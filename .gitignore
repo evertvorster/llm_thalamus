@@ -85,3 +85,6 @@ resources/graphics/*.jpeg
 resources/graphics/*.webp
 resources/graphics/*.svg
 *.wav
+
+# pi harness-loop state (generated: corpus cache, scan, proposals)
+.pi/harness/

@@ -1,0 +1,4 @@
+{
+  "check": "QT_QPA_PLATFORM=offscreen python3 -m pytest -q",
+  "autoInstall": false
+}
