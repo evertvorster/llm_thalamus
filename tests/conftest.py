@@ -16,6 +16,33 @@ import pytest
 # only ever uses PySide6, so name it rather than let the probe decide.
 os.environ.setdefault("PYTEST_QT_API", "pyside6")
 
+# ── Qt teardown ───────────────────────────────────────────────────
+
+@pytest.fixture(scope="session", autouse=True)
+def _delete_widgets_before_exit():
+    """Delete the Qt widgets the tests built, before PySide6's own cleanup runs.
+
+    At interpreter exit PySide6 walks every Python-owned Qt object and calls into
+    each one.  A widget whose C++ half is already gone makes that walk segfault,
+    so the suite exits 139 *after* reporting all tests passed — which is exactly
+    the number a CI gate reads.  Deleting the top-level widgets here (their
+    children go with them) makes the exit code mean what it says.
+    """
+    yield
+    try:
+        import shiboken6
+        from PySide6.QtWidgets import QApplication
+    except ImportError:
+        return
+    app = QApplication.instance()
+    if app is None:
+        return
+    for widget in app.topLevelWidgets():
+        if shiboken6.isValid(widget):
+            widget.close()
+            shiboken6.delete(widget)
+
+
 # ── Renderer test helpers ─────────────────────────────────────────
 
 def make_turn(role: str, content: str, **kw: Any) -> dict[str, Any]:
