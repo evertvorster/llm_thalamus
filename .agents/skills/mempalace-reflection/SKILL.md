@@ -35,8 +35,16 @@ context, a session whose material was under-covered last time, a claim you are a
 need to check you are superseding the right thing. Say in the diary that you crossed it and what you
 went back for — that is what keeps the next pass honest.
 
-**Time is not the budget here.** Filing well is worth the extra minutes; the only thing the cursor
-protects is not paying twice for the same reading.
+**Time and tokens are not the budget here.** Filing well is worth the extra minutes and the extra
+reads; the only thing the cursor protects is not paying twice for the same reading. Do not shorten a
+pass, skip a session, skim a candidate, or decline maintenance because it looks expensive — a memory
+that is misleading or missing costs more, later, on a harder project, than any amount of reading now.
+
+**Loop as long as the work needs, and write scratch documents.** A day's session may take twenty
+reads and a dozen temporary notes in `/tmp` — extract the user messages, then a candidate's
+surrounding turns, then the commits it cites, then the file the commit touched. Temp documents are
+disposable and are not memory: nothing in them has to be tidy, and nothing is filed from them until
+it passes §4. What must not happen is guessing from a fragment because reading further felt wasteful.
 
 ## 2. Size the work before doing it
 
@@ -136,6 +144,7 @@ That entry is the next pass's cursor.
 - Never delete.
 - Never write to prove the pass did something. A pass that files nothing has succeeded if nothing
   passed the test in §4.
+- Never cut a pass short to save tokens or time, and never skip a source because it looks expensive.
 - Never file before searching.
 - Never copy this procedure into a prompt or restate tool signatures from memory.
 
