@@ -29,6 +29,15 @@ covered and what it filed; the next pass starts where it stopped.
 - The cursor goes in **last, on success only** (step 8). An entry written before the work is done
   marks labour that never happened, and nothing downstream will notice.
 
+**The cursor is soft.** It exists so the same conversation is not re-read, not to stop you reaching
+backwards. Cross it when there is a reason: a candidate that only makes sense with its earlier
+context, a session whose material was under-covered last time, a claim you are about to supersede and
+need to check you are superseding the right thing. Say in the diary that you crossed it and what you
+went back for — that is what keeps the next pass honest.
+
+**Time is not the budget here.** Filing well is worth the extra minutes; the only thing the cursor
+protects is not paying twice for the same reading.
+
 ## 2. Size the work before doing it
 
 Do not start reading sessions until you can say how many there are.
@@ -132,7 +141,9 @@ That entry is the next pass's cursor.
 
 ## Not yet settled
 
-- **The bound.** A multi-day backlog could be fifty candidates. No cap has been earned by practice yet.
+- **How far back is justified.** The cursor is soft, so the open question is not a cap on candidates
+  but a rule for when reaching back pays: a candidate that needs its earlier context, a region left
+  thin last time, or a check before superseding. Today the answer is judgement, recorded in the diary.
 - **Whether MC's database is a source or only a pre-filter.** Reading it is a private-schema dependency.
 - **The verdict log.** A diary entry is readable but not countable; a JSONL sidecar is the reverse.
 - **The description above.** It decides when this skill loads; it is tuned by watching whether it fires
