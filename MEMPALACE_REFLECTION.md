@@ -1,0 +1,134 @@
+# MEMPALACE_REFLECTION.md
+
+Read this before any reflection or curation pass on MemPalace. It is the *procedure*; the palace's
+own skill files are the authority on tool parameters, and they are read every time — not recited.
+
+Load, in this order:
+
+- `/usr/share/pi/extensions/mempalace/skills/mempalace-memory/SKILL.md`
+- `…/references/reflecting.md` — the pass itself
+- `…/references/manage.md` — the write commands
+
+If a tool call is refused for a parameter it would ignore, the refusal is the documentation. Do not
+work around it.
+
+---
+
+## 1. Find the cursor
+
+The cursor is **the last diary entry whose topic is `reflection-run`**. That entry records the time it
+covered and what it filed; the next pass starts where it stopped.
+
+- No such entry yet → you are the first pass. State the window you are taking (e.g. "the last 7 days",
+  "every session modified since the last ordinary diary entry") before doing anything.
+- The cursor goes in **last, on success only** (step 8). An entry written before the work is done
+  marks labour that never happened, and nothing downstream will notice.
+
+## 2. Size the work before doing it
+
+Do not start reading sessions until you can say how many there are.
+
+**Sessions.** Files under `~/.pi/agent/sessions/<project-dir>/*.jsonl`. A session counts as new work
+when it has **entries** timestamped after the cursor — not when the file's mtime is later, and not
+when its header timestamp is later. A session that started in November and is still open has an mtime
+of now and an eleven-day-old header; only the entries answer the question.
+
+**Wing for each session** comes from its header `cwd`, the same way the extension does it:
+
+1. nearest ancestor directory holding a `mempalace.yaml` with a `wing:` line wins;
+2. otherwise the route in `~/.mempalace/pi-wings.json` — longest matching path prefix, with
+   `defaults` always included and `identityWing` as the agent's own memory;
+3. otherwise the directory name.
+
+A session in `~` is **top level, not unmappable**: that is where talking happens rather than work on
+one project, and the map already routes it. (Magic Context's "unmapped session" belongs to its own
+git-hash identity for the session→project backfill — a different system. Do not carry that word over.)
+
+**Magic Context (optional, and only as a pre-filter).** `memories` where `scope IN ('ecosystem',
+'universe')` are the rows MC itself judged bigger than this repository. `shareable` is *not* a filter:
+its question is "would a teammate on this same repo benefit", so a personal working-style rule is
+`shareable=0` and still belongs here. MC's `context.db` is read-only to us — never written.
+
+Report the counts, per wing, before the first write. If the answer is zero, say so and stop — a clean
+zero is a result.
+
+## 3. Decide, per candidate
+
+One candidate at a time, and the search comes first:
+
+| verdict | how the palace expresses it |
+|---|---|
+| **new** | `remember` (decision / problem / open_loop / preference / workflow / reference) or `fact` for one checkable value |
+| **supersedes** | `fact` with `oldObject` when a value changed; `update_drawer` in place, saying what closed it, when a claim changed |
+| **strengthens** | evidence or confidence added to the **existing** drawer — never a second drawer. Two copies are not corroboration; they drift |
+| **skip** | already covered, or not durable. Write nothing |
+
+`check_duplicate` or `ask` before every long write. A near-duplicate hit hands back the existing
+`drawerId`; update that, or pass `force: true` only if it genuinely is a second memory.
+
+## 4. The test before writing
+
+- **Would I act differently next month knowing this?** If not, it is a note, not memory.
+- **Keep the rationale, not just the decision.** The choice is visible in the code; the reason is not.
+- **Never write what a call did not prove.** "The build works" is a claim; an exit status is evidence.
+  If the evidence is a sample, say so in the drawer.
+
+## 5. Wing, room, shape
+
+- **Wing by subject, never by cwd.** The cwd decides which instruction file is read, not where the
+  drawer lands. Check the existing wings first (`taxonomy`); create a new one when nothing fits, named
+  from the shared spine rather than invented for one project.
+- **Room is the topic.** The type's default room (`decision` → `decisions`) applies only when no room
+  is given, and an explicit topic room is honoured.
+- **Structure follows from the content.** A `type:` header in the body; a write with neither a type nor
+  a room is refused, and that refusal is correct.
+
+## 6. Consolidate whatever the searching disturbs
+
+A pass that only writes never finds the drawers that are *wrong*, and those are the expensive ones.
+When a search surfaces a memory that is overtaken, contradicted, or describing a system that no longer
+exists: rewrite it in place with `closed: <date>`, a `resolution:` naming what ended it (commit, log
+line, version), and the original text kept verbatim underneath so the wrong belief and its correction
+both survive.
+
+Do not delete. `delete_drawer` is irreversible, has no dry run, and is the wrong tool for a memory that
+merely became untrue.
+
+## 7. Manage
+
+- `orphans` — dry run first; it removes drawers whose **absolute** source path is gone.
+- `closets` — only after re-rooming or a batch of new drawers, and check the size first: a dry run on
+  `llm_thalamus` reported 880 drawers over 80 sources, which is not worth paying to index four new
+  drawers.
+
+## 8. Close with the diary entry
+
+`diary_write(agentName="dora", topic="reflection-run")`, written **last**, recording:
+
+- the window it covered (the timestamp the next pass starts from);
+- filed: one line each, with the wing;
+- rewritten or superseded: drawer id and what closed it;
+- skipped: what and why — this is the part that stops the next pass redoing the argument;
+- anything left undone.
+
+That entry is the next pass's cursor.
+
+---
+
+## Never
+
+- Never dump a conversation into memory — the hooks already capture sessions, and a hand-written
+  transcript competes with real knowledge in the same index.
+- Never delete.
+- Never write to prove the pass did something. A pass that files nothing has succeeded if nothing
+  passed the test in §4.
+- Never file before searching.
+- Never copy this procedure into a prompt or restate tool signatures from memory.
+
+## Not yet settled
+
+- **The bound.** A multi-day backlog could be fifty candidates. No cap has been earned by practice yet.
+- **Whether MC's database is a source or only a pre-filter.** Reading it is a private-schema dependency.
+- **The verdict log.** A diary entry is readable but not countable; a JSONL sidecar is the reverse.
+- **This file's home.** It is read by hand today. If it should fire by itself it becomes a pi skill at
+  `.agents/skills/mempalace-reflection/SKILL.md`, where its description is advertised in the index.
