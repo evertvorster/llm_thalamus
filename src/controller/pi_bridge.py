@@ -525,10 +525,13 @@ class PiRPCBridge(QObject):
                 # statusText omitted or undefined → clear this status entry.
                 self.extension_ui_status.emit(key, "")
         elif method in ("setWidget", "setTitle", "set_editor_text"):
-            # Fire-and-forget — log visibly for now.
-            self.extension_ui_notify.emit(
-                f"extension ui: {method}", "info"
-            )
+            # TUI-only and fire-and-forget: llm_thalamus renders none of them, so
+            # there is nothing to do. They arrive often — pi-subagents repaints a
+            # fleet widget and Magic Context a todo overlay — and echoing each one
+            # filled the chat with "extension ui: setWidget" (294 during a single
+            # subagent run, and one per response after the ponytail review).
+            # stderr keeps them findable when one of these starts mattering.
+            print(f"[extension ui] {method} (ignored)", flush=True)
         else:
             self.extension_ui_notify.emit(
                 f"extension ui: unknown method {method}", "warning"
