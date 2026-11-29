@@ -55,6 +55,18 @@ when it has **entries** timestamped after the cursor — not when the file's mti
 when its header timestamp is later. A session that started in November and is still open has an mtime
 of now and an eleven-day-old header; only the entries answer the question.
 
+**Then read it properly.** Extract the day's messages to a temp document and read that, rather than
+sampling user turns and the two replies that look important:
+
+```python
+# user + assistant text and tool CALLS (not results) after the cursor, into /tmp/<project>_<day>.md
+```
+
+Sampling looks efficient and loses the pass its substance — measured 2026-11-29: reading the user
+messages only produced three drawers from a Stoichon session; the full 351 KB extraction produced
+five more, including two facts about the machine that no user turn mentioned. Tool results can stay
+out; assistant reasoning, the commit messages and the tool *arguments* cannot.
+
 **Wing for each session** comes from its header `cwd`, the same way the extension does it:
 
 1. nearest ancestor directory holding a `mempalace.yaml` with a `wing:` line wins;
