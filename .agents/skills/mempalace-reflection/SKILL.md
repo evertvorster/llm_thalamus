@@ -1,9 +1,14 @@
-# MEMPALACE_REFLECTION.md
+---
+name: mempalace-reflection
+description: The procedure for a MemPalace reflection or curation pass — finding the cursor, sizing the backlog, the four verdicts, consolidation of stale drawers, and the diary entry that closes the pass. Load when running a memory curation pass, when asked to review or tidy what has been remembered, or before filing a batch of memories rather than one.
+---
 
-Read this before any reflection or curation pass on MemPalace. It is the *procedure*; the palace's
-own skill files are the authority on tool parameters, and they are read every time — not recited.
+# MemPalace reflection
 
-Load, in this order:
+This is the *procedure*. The palace's own skill files are the authority on tool parameters, and they
+are read every time — never recited from memory.
+
+Load them before the pass:
 
 - `/usr/share/pi/extensions/mempalace/skills/mempalace-memory/SKILL.md`
 - `…/references/reflecting.md` — the pass itself
@@ -130,5 +135,5 @@ That entry is the next pass's cursor.
 - **The bound.** A multi-day backlog could be fifty candidates. No cap has been earned by practice yet.
 - **Whether MC's database is a source or only a pre-filter.** Reading it is a private-schema dependency.
 - **The verdict log.** A diary entry is readable but not countable; a JSONL sidecar is the reverse.
-- **This file's home.** It is read by hand today. If it should fire by itself it becomes a pi skill at
-  `.agents/skills/mempalace-reflection/SKILL.md`, where its description is advertised in the index.
+- **The description above.** It decides when this skill loads; it is tuned by watching whether it fires
+  on an ordinary single-drawer filing (too broad) or stays silent when a pass is due (too narrow).
