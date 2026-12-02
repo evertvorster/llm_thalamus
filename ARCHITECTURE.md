@@ -2,8 +2,8 @@
 
 llm_thalamus is a PySide6 desktop GUI for the [pi coding agent](https://pi.dev/). It is a
 frontend and nothing else: it spawns `pi --mode rpc` as a child process, speaks JSON lines over
-stdin/stdout, and renders what comes back. It ships no LLM runtime, no tool implementations and no
-compaction strategy — those live in pi.
+stdin/stdout, and renders what comes back. It ships no LLM runtime and no compaction strategy —
+those live in pi.
 
 Its own context management is Magic Context's, as a pi extension; llm_thalamus stays out of it.
 
@@ -46,8 +46,8 @@ ran, so concurrency is confined to where Qt already provides it (QProcess, QThre
 ## Layers
 
 - `src/controller/` — no Qt widgets. `pi_bridge` (process + protocol), `peak_pricing` (pure
-  arithmetic over DeepSeek's UTC windows), `memory_cost` (cost accounting), `stt` (whisper model
-  management and inference).
+  arithmetic over DeepSeek's UTC windows), `memory_cost` (read-only spend accounting out of
+  pi-memory's SQLite), `stt` (whisper model management and inference).
 - `src/ui/` — widgets only, plus `chat_renderer`, which owns the HTML document, the
   `QWebEngineView` page and the `thalamus://` URL bridge.
 - `tests/` — hands off the GUI except where it cannot be: `QT_QPA_PLATFORM=offscreen`, pytest-qt,
@@ -57,5 +57,9 @@ ran, so concurrency is confined to where Qt already provides it (QProcess, QThre
 ## What it does not do
 
 - No compaction, no summarisation, no memory store. That is Magic Context inside pi.
-- No tool implementations. pi's tools, pi's extensions, pi's skills, unchanged.
+- No tool implementations of its own. pi's tools, extensions and skills are unchanged; what the app
+  adds is a *pi config directory* it can point pi at — `resources/pi-config/` — holding models,
+  settings, and two extensions: one registering the image-generation and TTS tools, one driving the
+  confirmation dialog for dangerous bash commands. The directory is chosen in Settings; with it
+  unselected, pi runs exactly as it would anywhere else.
 - No network service, no daemon, no database. One window, one child process, files on disk.
