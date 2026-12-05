@@ -98,3 +98,43 @@ class TestThalamusUrls:
 
         assert _click("thalamus://navigate-page/not-a-number", page) is False
         assert target == []
+
+
+class TestCreateWindow:
+    """The context menu's "open in new tab" is the only thing that makes a tab."""
+
+    def test_without_a_factory_the_page_keeps_handling_it(self, page):
+        from PySide6.QtWebEngineCore import QWebEnginePage
+
+        assert page.createWindow(QWebEnginePage.WebWindowType.WebBrowserTab) is page
+
+    def test_a_factory_page_is_returned_for_a_tab_request(self, page, qapp):
+        from PySide6.QtWebEngineCore import QWebEnginePage
+
+        made = QWebEnginePage(page)
+        page.set_tab_factory(lambda _url: made)
+
+        assert page.createWindow(QWebEnginePage.WebWindowType.WebBrowserTab) is made
+
+    def test_a_declined_request_goes_to_the_desktop_and_the_load_is_cancelled(
+        self, page, monkeypatch
+    ):
+        from PySide6.QtWebEngineCore import QWebEnginePage
+
+        from ui import chat_renderer
+
+        opened: list[str] = []
+        monkeypatch.setattr(
+            chat_renderer.QDesktopServices, "openUrl", lambda u: opened.append(u.toString())
+        )
+        page.set_tab_factory(lambda _url: None)
+
+        assert page.createWindow(QWebEnginePage.WebWindowType.WebBrowserTab) is None
+        assert opened, "the desktop handler should have been asked"
+
+    def test_other_window_types_ignore_the_factory(self, page, qapp):
+        from PySide6.QtWebEngineCore import QWebEnginePage
+
+        page.set_tab_factory(lambda _url: QWebEnginePage(page))
+
+        assert page.createWindow(QWebEnginePage.WebWindowType.WebBrowserWindow) is page

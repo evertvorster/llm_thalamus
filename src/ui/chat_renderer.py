@@ -205,7 +205,33 @@ def format_content_to_html(content: str) -> str:
     html = "".join(out)
     for index, player in enumerate(audio_players):
         html = html.replace(_AUDIO_TOKEN.format(index), player)
-    return html
+    return _linkify_images(html)
+
+
+_IMG_TAG = re.compile(r"<img\b[^>]*>", re.IGNORECASE)
+_SRC_ATTR = re.compile(r'\bsrc="([^"]+)"')
+
+
+def _linkify_images(html: str) -> str:
+    """Wrap rendered ``<img>`` tags in a link to their own source.
+
+    An image with no ``href`` gives the context menu and the desktop handler
+    nothing to act on; wrapped, "Open image in new tab" and the system image
+    viewer both have a target.  Code blocks are already escaped by then, so a
+    quoted ``<img`` is never touched.
+    """
+
+    def wrap(match: re.Match) -> str:
+        tag = match.group(0)
+        src = _SRC_ATTR.search(tag)
+        if not src:
+            return tag
+        href = src.group(1)
+        if href.startswith(("http://", "https://", "data:")):
+            return tag
+        return f'<a class="image-link" href="{href}">{tag}</a>'
+
+    return _IMG_TAG.sub(wrap, html)
 
 
 def _format_json_block(value: Any) -> str:
@@ -925,7 +951,30 @@ class _ChatPage(QWebEnginePage):
     copyRequested = Signal(str)
     navigatePageRequested = Signal(int)
 
-    def createWindow(self, _type: Any) -> _ChatPage:
+    def __init__(self, parent: Any = None) -> None:
+        super().__init__(parent)
+        # Set by the renderer; returns a page that already lives in a new tab,
+        # or None when the request should not become a tab at all.
+        self._tab_factory: Any = None
+
+    def set_tab_factory(self, factory: Any) -> None:
+        self._tab_factory = factory
+
+    def createWindow(self, wtype: Any) -> Any:
+        # The context menu's "Open link/image in new tab" lands here.  A plain
+        # click never does — that is still the desktop's handler, below.
+        factory = self._tab_factory
+        if factory is not None and wtype in (
+            QWebEnginePage.WebWindowType.WebBrowserTab,
+            QWebEnginePage.WebWindowType.WebBrowserBackgroundTab,
+        ):
+            page = factory(self.requestedUrl())
+            if page is not None:
+                return page
+            # Not ours to show: hand it to the desktop and cancel the load, so
+            # the transcript is never replaced by the page.
+            QDesktopServices.openUrl(self.requestedUrl())
+            return None
         return self
 
     def acceptNavigationRequest(
@@ -1656,7 +1705,6 @@ class ChatRenderer(QWidget):
         self._view.loadFinished.connect(self._on_load_finished)
         self._page.copyRequested.connect(self._on_copy_requested)
         self._page.navigatePageRequested.connect(self._on_navigate_page)
-
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.addWidget(self._view)
@@ -1714,6 +1762,15 @@ class ChatRenderer(QWidget):
     def set_theme(self, theme: dict[str, str] | None) -> None:
         self._theme = theme
         self._render()
+
+    def set_tab_factory(self, factory: Any) -> None:
+        """Supply the callback that turns "open in new tab" into a viewer tab.
+
+        The callback receives the requested ``QUrl`` and returns the page the
+        engine should load into (already inside a new tab), or ``None`` when the
+        request belongs to the desktop instead.
+        """
+        self._page.set_tab_factory(factory)
 
     def persist_zoom(self) -> None:
         s = QSettings(self._SETTINGS_ORG, self._SETTINGS_KEY)

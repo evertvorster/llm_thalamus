@@ -928,3 +928,30 @@ class TestThemeGuard:
         doc = _build_html_document("x", theme={"evil": "#fff"})
 
         assert "--evil" not in doc
+
+
+class TestImageLinks:
+    """An image with no href gives the context menu nothing to open."""
+
+    def test_rendered_image_is_wrapped_in_a_link(self):
+        from ui.chat_renderer import format_content_to_html
+
+        html = format_content_to_html("![a cat](/tmp/cat.png)")
+
+        assert '<a class="image-link" href="/tmp/cat.png">' in html
+        assert "<img" in html
+
+    def test_remote_and_data_images_are_left_alone(self):
+        from ui.chat_renderer import _linkify_images
+
+        for src in ("https://example.com/a.png", "data:image/png;base64,AAA"):
+            html = _linkify_images(f'<img src="{src}">')
+            assert "<a " not in html
+
+    def test_a_quoted_img_in_a_code_fence_is_not_linkified(self):
+        from ui.chat_renderer import format_content_to_html
+
+        html = format_content_to_html('```html\n<img src="/tmp/x.png">\n```')
+
+        assert "<a class" not in html
+        assert "&lt;img" in html

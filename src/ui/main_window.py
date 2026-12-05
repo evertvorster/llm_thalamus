@@ -8,8 +8,9 @@ import re
 import subprocess
 import time
 from pathlib import Path
+from typing import Any
 
-from PySide6.QtCore import Qt, QSettings, QTimer, QObject, Signal
+from PySide6.QtCore import Qt, QSettings, QTimer, QObject, QUrl, Signal
 
 from PySide6.QtGui import QShortcut, QKeySequence
 from PySide6.QtWidgets import (
@@ -28,6 +29,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSizePolicy,
+    QTabWidget,
     QTextEdit,
     QVBoxLayout,
     QWidget,
@@ -222,6 +224,16 @@ class MainWindow(QWidget):
 
         # --- chat (full width) ---
         self.chat = ChatRenderer()
+
+        # Tabs: index 0 is always the live session; the bar hides itself while
+        # it is the only tab, so a plain session looks exactly as before.
+        self._chat_tabs = QTabWidget()
+        self._chat_tabs.setDocumentMode(True)
+        self._chat_tabs.setTabsClosable(False)
+        self._chat_tabs.tabCloseRequested.connect(self._on_close_tab)
+        self._chat_tabs.addTab(self.chat, "Session")
+        self._sync_tab_bar()
+        self.chat.set_tab_factory(self._open_url_in_tab)
 
         self.chat_input = AttachmentBar()
         self.chat_input.sendRequested.connect(self._on_send)
@@ -594,7 +606,7 @@ class MainWindow(QWidget):
         left_col = QVBoxLayout()
         left_col.setContentsMargins(0, 0, 0, 0)
         left_col.setSpacing(6)
-        left_col.addWidget(self.chat, 1)
+        left_col.addWidget(self._chat_tabs, 1)
         left_col.addWidget(self.chat_input)
 
         main_row = QHBoxLayout()
@@ -1102,6 +1114,71 @@ class MainWindow(QWidget):
             })
 
     # ── slots: session management ──────────────────────────────
+
+    # ── viewer tabs ───────────────────────────────────────────────
+    # What a tab can render.  Anything else (an archive, a binary, an audio
+    # file) keeps going to the desktop's own handler on a click, and the
+    # context menu's "open in new tab" falls back to the same place.
+    #
+    # `.html`, `.htm` and `.svg` are deliberately absent: a tab has
+    # LocalContentCanAccessFileUrls on, so a document that can run script would
+    # run it with access to the filesystem.  In the chat view that is impossible
+    # (model HTML is escaped); opening such a file in a tab would hand it back.
+    # The desktop's browser is the right place for them.
+    _TABBABLE_SUFFIXES = frozenset(
+        {
+            ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".ico",
+            ".pdf", ".txt", ".md", ".json", ".log", ".csv", ".tsv",
+            ".yaml", ".yml", ".toml", ".ini", ".cfg", ".conf",
+            ".py", ".gd", ".gdshader", ".glsl", ".sh", ".xml",
+        }
+    )
+
+    def _sync_tab_bar(self) -> None:
+        """The tab bar only exists while there is something to switch to."""
+        self._chat_tabs.tabBar().setVisible(self._chat_tabs.count() > 1)
+        self._chat_tabs.setTabsClosable(self._chat_tabs.count() > 1)
+
+    def _on_close_tab(self, index: int) -> None:
+        if index <= 0:  # the session tab is not closable
+            return
+        widget = self._chat_tabs.widget(index)
+        self._chat_tabs.removeTab(index)
+        if widget is not None:
+            widget.deleteLater()
+        self._sync_tab_bar()
+
+    def _open_url_in_tab(self, url: QUrl) -> Any:
+        """Open a file the engine can render in a viewer tab.
+
+        Returns the page for the engine to load into, or ``None`` when the URL
+        is not ours to show — the caller then leaves it to the desktop.
+        """
+        if url.scheme() != "file":
+            return None
+        path = Path(url.toLocalFile())
+        if path.suffix.lower() not in self._TABBABLE_SUFFIXES or not path.exists():
+            return None
+
+        from PySide6.QtWebEngineCore import QWebEnginePage, QWebEngineSettings
+        from PySide6.QtWebEngineWidgets import QWebEngineView
+
+        view = QWebEngineView()
+        page = QWebEnginePage(view)
+        page.settings().setAttribute(
+            QWebEngineSettings.WebAttribute.LocalContentCanAccessFileUrls, True
+        )
+        # Nothing a viewer shows needs script, and the page can reach local
+        # files: keep both halves apart.
+        page.settings().setAttribute(
+            QWebEngineSettings.WebAttribute.JavascriptEnabled, False
+        )
+        view.setPage(page)
+
+        index = self._chat_tabs.addTab(view, path.name[:30] or "File")
+        self._chat_tabs.setCurrentIndex(index)
+        self._sync_tab_bar()
+        return page
 
     def _on_open_session_dialog(self) -> None:
         """Create (or show) the non‑modal session manager dialog."""
