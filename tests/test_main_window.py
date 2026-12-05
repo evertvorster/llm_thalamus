@@ -1425,59 +1425,79 @@ class TestViewerTabs:
         assert main_window._chat_tabs.count() == 1
         assert not main_window._chat_tabs.tabBar().isVisible()
 
-    def test_supported_file_opens_in_a_tab(self, main_window, tmp_path):
+    def test_a_tab_is_opened_empty_and_named_when_the_load_arrives(
+        self, main_window, tmp_path
+    ):
         from PySide6.QtCore import QUrl
 
         note = tmp_path / "notes.md"
         note.write_text("# hi\n")
 
-        page = main_window._open_url_in_tab(QUrl.fromLocalFile(str(note)))
+        page = main_window._new_viewer_tab()
 
-        assert page is not None
         assert main_window._chat_tabs.count() == 2
+        assert main_window._chat_tabs.tabText(1) == "File"
+        assert main_window._decide_viewer_navigation(page.parent(), QUrl.fromLocalFile(str(note)))
         assert main_window._chat_tabs.tabText(1) == "notes.md"
 
-    def test_a_document_the_engine_cannot_show_is_left_alone(self, main_window, tmp_path):
+    def test_a_document_the_engine_cannot_show_closes_its_tab(self, main_window, tmp_path, monkeypatch):
         from PySide6.QtCore import QUrl
 
+        from ui import main_window as mw
+
+        opened: list[str] = []
+        monkeypatch.setattr(
+            mw.QDesktopServices, "openUrl", lambda u: opened.append(u.toString())
+        )
         archive = tmp_path / "payload.tar.zst"
         archive.write_bytes(b"\x28\xb5\x2f\xfd")
 
-        assert main_window._open_url_in_tab(QUrl.fromLocalFile(str(archive))) is None
-        assert main_window._chat_tabs.count() == 1
+        page = main_window._new_viewer_tab()
+        allow = main_window._decide_viewer_navigation(page.parent(), QUrl.fromLocalFile(str(archive)))
 
-    def test_https_never_becomes_a_tab(self, main_window):
+        assert allow is False
+        assert main_window._chat_tabs.count() == 1
+        assert opened, "the desktop should have been asked"
+
+    def test_https_never_becomes_a_tab(self, main_window, monkeypatch):
         from PySide6.QtCore import QUrl
 
-        assert main_window._open_url_in_tab(QUrl("https://example.com/x.png")) is None
+        from ui import main_window as mw
+
+        monkeypatch.setattr(mw.QDesktopServices, "openUrl", lambda u: None)
+        page = main_window._new_viewer_tab()
+
+        assert main_window._decide_viewer_navigation(page.parent(), QUrl("https://example.com/x.png")) is False
+        assert main_window._chat_tabs.count() == 1
+
+    def test_a_document_that_can_run_script_is_not_given_a_tab(self, main_window, tmp_path, monkeypatch):
+        from PySide6.QtCore import QUrl
+
+        from ui import main_window as mw
+
+        monkeypatch.setattr(mw.QDesktopServices, "openUrl", lambda u: None)
+        # A tab allows local file access, so a page that can run script must not
+        # land in one; the desktop's browser is where those belong.
+        for name in ("page.html", "vector.svg"):
+            f = tmp_path / name
+            f.write_text("<html></html>")
+            page = main_window._new_viewer_tab()
+            assert main_window._decide_viewer_navigation(page.parent(), QUrl.fromLocalFile(str(f))) is False
+        assert main_window._chat_tabs.count() == 1
 
     def test_the_session_tab_cannot_be_closed(self, main_window):
         main_window._on_close_tab(0)
 
         assert main_window._chat_tabs.count() == 1
 
-    def test_closing_a_viewer_tab_removes_it(self, main_window, tmp_path):
-        from PySide6.QtCore import QUrl
-
-        note = tmp_path / "log.txt"
-        note.write_text("x\n")
-        main_window._open_url_in_tab(QUrl.fromLocalFile(str(note)))
+    def test_closing_a_viewer_tab_removes_it(self, main_window):
+        main_window._new_viewer_tab()
         assert main_window._chat_tabs.count() == 2
 
         main_window._on_close_tab(1)
 
         assert main_window._chat_tabs.count() == 1
         assert not main_window._chat_tabs.tabBar().isVisible()
-
-    def test_a_document_that_can_run_script_is_not_given_a_tab(self, main_window, tmp_path):
-        from PySide6.QtCore import QUrl
-
-        # A tab allows local file access, so a page that can run script must not
-        # land in one; the desktop's browser is where those belong.
-        for name in ("page.html", "vector.svg"):
-            f = tmp_path / name
-            f.write_text("<html></html>")
-            assert main_window._open_url_in_tab(QUrl.fromLocalFile(str(f))) is None
 
 
 class TestStoredTheme:

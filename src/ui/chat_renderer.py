@@ -962,19 +962,15 @@ class _ChatPage(QWebEnginePage):
 
     def createWindow(self, wtype: Any) -> Any:
         # The context menu's "Open link/image in new tab" lands here.  A plain
-        # click never does — that is still the desktop's handler, below.
+        # click never does — that is still the desktop's handler, below.  The
+        # target URL is not available yet (requestedUrl() reports this page's
+        # own data URL); it arrives at the page the factory returns.
         factory = self._tab_factory
         if factory is not None and wtype in (
             QWebEnginePage.WebWindowType.WebBrowserTab,
             QWebEnginePage.WebWindowType.WebBrowserBackgroundTab,
         ):
-            page = factory(self.requestedUrl())
-            if page is not None:
-                return page
-            # Not ours to show: hand it to the desktop and cancel the load, so
-            # the transcript is never replaced by the page.
-            QDesktopServices.openUrl(self.requestedUrl())
-            return None
+            return factory()
         return self
 
     def acceptNavigationRequest(

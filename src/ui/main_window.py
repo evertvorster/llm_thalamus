@@ -12,7 +12,8 @@ from typing import Any
 
 from PySide6.QtCore import Qt, QSettings, QTimer, QObject, QUrl, Signal
 
-from PySide6.QtGui import QShortcut, QKeySequence
+from PySide6.QtGui import QDesktopServices, QKeySequence, QShortcut
+from PySide6.QtWebEngineCore import QWebEnginePage
 from PySide6.QtWidgets import (
     QApplication,
     QDialog,
@@ -197,6 +198,27 @@ class _Section(QWidget):
         self._body.setVisible(self._has_content and self._expanded)
 
 
+class _ViewerPage(QWebEnginePage):
+    """The page inside a viewer tab: one file, or the desktop's problem.
+
+    ``requestedUrl()`` is useless in ``createWindow`` — Qt hands the *page's* own
+    data URL there, not the link target (measured 2026-12-05).  The target does
+    arrive, correctly, at this page's ``acceptNavigationRequest``, which is why
+    the decision lives here.
+    """
+
+    def __init__(self, decide: Any, parent: Any = None) -> None:
+        super().__init__(parent)
+        self._decide = decide
+
+    def acceptNavigationRequest(
+        self, url: QUrl, nav_type: Any, is_main_frame: bool
+    ) -> bool:
+        if is_main_frame:
+            return bool(self._decide(self.parent(), url))
+        return super().acceptNavigationRequest(url, nav_type, is_main_frame)
+
+
 class MainWindow(QWidget):
     """A minimal Qt window connecting PiRPCBridge signals to ChatRenderer."""
 
@@ -234,7 +256,7 @@ class MainWindow(QWidget):
         self._chat_tabs.tabCloseRequested.connect(self._on_close_tab)
         self._chat_tabs.addTab(self.chat, "Session")
         self._sync_tab_bar()
-        self.chat.set_tab_factory(self._open_url_in_tab)
+        self.chat.set_tab_factory(self._new_viewer_tab)
 
         self.chat_input = AttachmentBar()
         self.chat_input.sendRequested.connect(self._on_send)
@@ -1169,23 +1191,18 @@ class MainWindow(QWidget):
             widget.deleteLater()
         self._sync_tab_bar()
 
-    def _open_url_in_tab(self, url: QUrl) -> Any:
-        """Open a file the engine can render in a viewer tab.
+    def _new_viewer_tab(self) -> Any:
+        """Open an empty viewer tab and hand its page to the engine.
 
-        Returns the page for the engine to load into, or ``None`` when the URL
-        is not ours to show — the caller then leaves it to the desktop.
+        Nothing is loaded yet: Qt loads the requested URL into the page it gets
+        back, and ``_decide_viewer_navigation`` names the tab — or sends the
+        request to the desktop and closes the tab again.
         """
-        if url.scheme() != "file":
-            return None
-        path = Path(url.toLocalFile())
-        if path.suffix.lower() not in self._TABBABLE_SUFFIXES or not path.exists():
-            return None
-
-        from PySide6.QtWebEngineCore import QWebEnginePage, QWebEngineSettings
+        from PySide6.QtWebEngineCore import QWebEngineSettings
         from PySide6.QtWebEngineWidgets import QWebEngineView
 
         view = QWebEngineView()
-        page = QWebEnginePage(view)
+        page = _ViewerPage(self._decide_viewer_navigation, view)
         page.settings().setAttribute(
             QWebEngineSettings.WebAttribute.LocalContentCanAccessFileUrls, True
         )
@@ -1196,10 +1213,23 @@ class MainWindow(QWidget):
         )
         view.setPage(page)
 
-        index = self._chat_tabs.addTab(view, path.name[:30] or "File")
+        index = self._chat_tabs.addTab(view, "File")
         self._chat_tabs.setCurrentIndex(index)
         self._sync_tab_bar()
         return page
+
+    def _decide_viewer_navigation(self, view: Any, url: QUrl) -> bool:
+        """Allow a file the engine can show; hand anything else to the desktop."""
+        path = Path(url.toLocalFile()) if url.scheme() == "file" else None
+        index = self._chat_tabs.indexOf(view)
+        if path is None or path.suffix.lower() not in self._TABBABLE_SUFFIXES:
+            if index > 0:
+                self._on_close_tab(index)
+            QDesktopServices.openUrl(url)
+            return False
+        if index > 0:
+            self._chat_tabs.setTabText(index, path.name[:30] or "File")
+        return True
 
     def _on_open_session_dialog(self) -> None:
         """Create (or show) the non‑modal session manager dialog."""

@@ -112,29 +112,17 @@ class TestCreateWindow:
         from PySide6.QtWebEngineCore import QWebEnginePage
 
         made = QWebEnginePage(page)
-        page.set_tab_factory(lambda _url: made)
+        page.set_tab_factory(lambda: made)  # no URL: it arrives at the new page
 
         assert page.createWindow(QWebEnginePage.WebWindowType.WebBrowserTab) is made
-
-    def test_a_declined_request_goes_to_the_desktop_and_the_load_is_cancelled(
-        self, page, monkeypatch
-    ):
-        from PySide6.QtWebEngineCore import QWebEnginePage
-
-        from ui import chat_renderer
-
-        opened: list[str] = []
-        monkeypatch.setattr(
-            chat_renderer.QDesktopServices, "openUrl", lambda u: opened.append(u.toString())
+        assert (
+            page.createWindow(QWebEnginePage.WebWindowType.WebBrowserBackgroundTab)
+            is made
         )
-        page.set_tab_factory(lambda _url: None)
-
-        assert page.createWindow(QWebEnginePage.WebWindowType.WebBrowserTab) is None
-        assert opened, "the desktop handler should have been asked"
 
     def test_other_window_types_ignore_the_factory(self, page, qapp):
         from PySide6.QtWebEngineCore import QWebEnginePage
 
-        page.set_tab_factory(lambda _url: QWebEnginePage(page))
+        page.set_tab_factory(lambda: QWebEnginePage(page))
 
         assert page.createWindow(QWebEnginePage.WebWindowType.WebBrowserWindow) is page
