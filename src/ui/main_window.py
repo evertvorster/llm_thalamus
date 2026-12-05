@@ -255,8 +255,9 @@ class MainWindow(QWidget):
         self._chat_tabs.setTabsClosable(False)
         self._chat_tabs.tabCloseRequested.connect(self._on_close_tab)
         self._chat_tabs.addTab(self.chat, "Session")
+        self._viewer_windows: set[Any] = set()  # top-levels nothing else owns
         self._sync_tab_bar()
-        self.chat.set_tab_factory(self._new_viewer_tab)
+        self.chat.set_tab_factory(self._new_viewer)
 
         self.chat_input = AttachmentBar()
         self.chat_input.sendRequested.connect(self._on_send)
@@ -1191,18 +1192,45 @@ class MainWindow(QWidget):
             widget.deleteLater()
         self._sync_tab_bar()
 
-    def _new_viewer_tab(self) -> Any:
-        """Open an empty viewer tab and hand its page to the engine.
+    def _new_viewer(self, kind: str) -> Any:
+        """Open a viewer — a tab, or a window of its own — for a context menu.
 
         Nothing is loaded yet: Qt loads the requested URL into the page it gets
-        back, and ``_decide_viewer_navigation`` names the tab — or sends the
-        request to the desktop and closes the tab again.
+        back, and ``_decide_viewer_navigation`` names the container or sends
+        the request to the desktop and closes it again.
         """
-        from PySide6.QtWebEngineCore import QWebEngineSettings
         from PySide6.QtWebEngineWidgets import QWebEngineView
 
         view = QWebEngineView()
         page = _ViewerPage(self._decide_viewer_navigation, view)
+
+        if kind == "window":
+            window = QWidget()
+            window.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+            window.resize(900, 700)
+            layout = QVBoxLayout(window)
+            layout.setContentsMargins(0, 0, 0, 0)
+            layout.addWidget(view)
+            window.hide()  # shown once the load is accepted
+            # Nothing else keeps this window alive: a parentless QWidget is
+            # owned by Python, and would be collected (with its view) the
+            # moment this method returned.
+            self._viewer_windows.add(window)
+            window.destroyed.connect(
+                lambda *_, w=window: self._viewer_windows.discard(w)
+            )
+        else:
+            index = self._chat_tabs.addTab(view, "File")
+            self._chat_tabs.setCurrentIndex(index)
+            self._sync_tab_bar()
+
+        self._configure_viewer_page(page)
+        view.setPage(page)
+        return page
+
+    def _configure_viewer_page(self, page: Any) -> None:
+        from PySide6.QtWebEngineCore import QWebEngineSettings
+
         page.settings().setAttribute(
             QWebEngineSettings.WebAttribute.LocalContentCanAccessFileUrls, True
         )
@@ -1211,24 +1239,30 @@ class MainWindow(QWidget):
         page.settings().setAttribute(
             QWebEngineSettings.WebAttribute.JavascriptEnabled, False
         )
-        view.setPage(page)
-
-        index = self._chat_tabs.addTab(view, "File")
-        self._chat_tabs.setCurrentIndex(index)
-        self._sync_tab_bar()
-        return page
 
     def _decide_viewer_navigation(self, view: Any, url: QUrl) -> bool:
         """Allow a file the engine can show; hand anything else to the desktop."""
         path = Path(url.toLocalFile()) if url.scheme() == "file" else None
         index = self._chat_tabs.indexOf(view)
+        in_tab = index > 0
+        window = None if in_tab else view.window()
+        if window is not None and window is self:
+            window = None
+
         if path is None or path.suffix.lower() not in self._TABBABLE_SUFFIXES:
-            if index > 0:
+            if in_tab:
                 self._on_close_tab(index)
+            elif window is not None:
+                window.close()
             QDesktopServices.openUrl(url)
             return False
-        if index > 0:
-            self._chat_tabs.setTabText(index, path.name[:30] or "File")
+
+        name = path.name[:30] or "File"
+        if in_tab:
+            self._chat_tabs.setTabText(index, name)
+        elif window is not None:
+            window.setWindowTitle(f"{name} — llm_thalamus")
+            window.show()
         return True
 
     def _on_open_session_dialog(self) -> None:

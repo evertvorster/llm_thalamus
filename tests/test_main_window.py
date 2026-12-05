@@ -1433,7 +1433,7 @@ class TestViewerTabs:
         note = tmp_path / "notes.md"
         note.write_text("# hi\n")
 
-        page = main_window._new_viewer_tab()
+        page = main_window._new_viewer("tab")
 
         assert main_window._chat_tabs.count() == 2
         assert main_window._chat_tabs.tabText(1) == "File"
@@ -1452,7 +1452,7 @@ class TestViewerTabs:
         archive = tmp_path / "payload.tar.zst"
         archive.write_bytes(b"\x28\xb5\x2f\xfd")
 
-        page = main_window._new_viewer_tab()
+        page = main_window._new_viewer("tab")
         allow = main_window._decide_viewer_navigation(page.parent(), QUrl.fromLocalFile(str(archive)))
 
         assert allow is False
@@ -1465,7 +1465,7 @@ class TestViewerTabs:
         from ui import main_window as mw
 
         monkeypatch.setattr(mw.QDesktopServices, "openUrl", lambda u: None)
-        page = main_window._new_viewer_tab()
+        page = main_window._new_viewer("tab")
 
         assert main_window._decide_viewer_navigation(page.parent(), QUrl("https://example.com/x.png")) is False
         assert main_window._chat_tabs.count() == 1
@@ -1481,9 +1481,25 @@ class TestViewerTabs:
         for name in ("page.html", "vector.svg"):
             f = tmp_path / name
             f.write_text("<html></html>")
-            page = main_window._new_viewer_tab()
+            page = main_window._new_viewer("tab")
             assert main_window._decide_viewer_navigation(page.parent(), QUrl.fromLocalFile(str(f))) is False
         assert main_window._chat_tabs.count() == 1
+
+    def test_a_window_is_its_own_place(self, main_window, tmp_path):
+        from PySide6.QtCore import QUrl
+
+        note = tmp_path / "notes.md"
+        note.write_text("# hi\n")
+
+        page = main_window._new_viewer("window")
+        view = page.parent()
+
+        assert main_window._chat_tabs.count() == 1, "a window is not a tab"
+        assert main_window._decide_viewer_navigation(view, QUrl.fromLocalFile(str(note)))
+        window = view.window()
+        assert window is not main_window
+        assert "notes.md" in window.windowTitle()
+        window.close()
 
     def test_the_session_tab_cannot_be_closed(self, main_window):
         main_window._on_close_tab(0)
@@ -1491,7 +1507,7 @@ class TestViewerTabs:
         assert main_window._chat_tabs.count() == 1
 
     def test_closing_a_viewer_tab_removes_it(self, main_window):
-        main_window._new_viewer_tab()
+        main_window._new_viewer("tab")
         assert main_window._chat_tabs.count() == 2
 
         main_window._on_close_tab(1)

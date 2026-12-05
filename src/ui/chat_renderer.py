@@ -961,17 +961,23 @@ class _ChatPage(QWebEnginePage):
         self._tab_factory = factory
 
     def createWindow(self, wtype: Any) -> Any:
-        # The context menu's "Open link/image in new tab" lands here.  A plain
-        # click never does — that is still the desktop's handler, below.  The
-        # target URL is not available yet (requestedUrl() reports this page's
-        # own data URL); it arrives at the page the factory returns.
+        # The context menu's "Open link/image in new tab" (and "...in a new
+        # window") lands here.  A plain click never does — that is still the
+        # desktop's handler, below.  The target URL is not available yet
+        # (requestedUrl() reports this page's own data URL); it arrives at the
+        # page the factory returns, so the factory is told what kind of window
+        # was asked for and nothing else.
         factory = self._tab_factory
-        if factory is not None and wtype in (
-            QWebEnginePage.WebWindowType.WebBrowserTab,
-            QWebEnginePage.WebWindowType.WebBrowserBackgroundTab,
-        ):
-            return factory()
-        return self
+        if factory is not None:
+            if wtype in (
+                QWebEnginePage.WebWindowType.WebBrowserTab,
+                QWebEnginePage.WebWindowType.WebBrowserBackgroundTab,
+            ):
+                return factory("tab")
+            if wtype == QWebEnginePage.WebWindowType.WebBrowserWindow:
+                return factory("window")
+        # Nothing else may navigate this view: the transcript is the document.
+        return None
 
     def acceptNavigationRequest(
         self, url: QUrl, nav_type: Any, is_main_frame: bool
@@ -1760,11 +1766,11 @@ class ChatRenderer(QWidget):
         self._render()
 
     def set_tab_factory(self, factory: Any) -> None:
-        """Supply the callback that turns "open in new tab" into a viewer tab.
+        """Supply the callback that turns "open in …" into a viewer.
 
-        The callback receives the requested ``QUrl`` and returns the page the
-        engine should load into (already inside a new tab), or ``None`` when the
-        request belongs to the desktop instead.
+        It receives ``"tab"`` or ``"window"`` and returns the page the engine
+        should load into; the URL arrives at that page afterwards, because
+        ``requestedUrl()`` reports this document's own data URL instead.
         """
         self._page.set_tab_factory(factory)
 

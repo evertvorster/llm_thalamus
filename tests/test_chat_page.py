@@ -103,26 +103,31 @@ class TestThalamusUrls:
 class TestCreateWindow:
     """The context menu's "open in new tab" is the only thing that makes a tab."""
 
-    def test_without_a_factory_the_page_keeps_handling_it(self, page):
+    def test_without_a_factory_nothing_opens(self, page):
         from PySide6.QtWebEngineCore import QWebEnginePage
 
-        assert page.createWindow(QWebEnginePage.WebWindowType.WebBrowserTab) is page
+        # Never return self: that would navigate the transcript away.
+        assert page.createWindow(QWebEnginePage.WebWindowType.WebBrowserTab) is None
 
     def test_a_factory_page_is_returned_for_a_tab_request(self, page, qapp):
         from PySide6.QtWebEngineCore import QWebEnginePage
 
         made = QWebEnginePage(page)
-        page.set_tab_factory(lambda: made)  # no URL: it arrives at the new page
+        asked: list[str] = []
+        page.set_tab_factory(lambda kind: (asked.append(kind), made)[1])
 
         assert page.createWindow(QWebEnginePage.WebWindowType.WebBrowserTab) is made
         assert (
             page.createWindow(QWebEnginePage.WebWindowType.WebBrowserBackgroundTab)
             is made
         )
+        assert page.createWindow(QWebEnginePage.WebWindowType.WebBrowserWindow) is made
+        assert asked == ["tab", "tab", "window"]
 
-    def test_other_window_types_ignore_the_factory(self, page, qapp):
+    def test_nothing_else_may_navigate_the_transcript(self, page, qapp):
         from PySide6.QtWebEngineCore import QWebEnginePage
 
-        page.set_tab_factory(lambda: QWebEnginePage(page))
+        page.set_tab_factory(lambda _kind: QWebEnginePage(page))
 
-        assert page.createWindow(QWebEnginePage.WebWindowType.WebBrowserWindow) is page
+        # Never return self: that would navigate the transcript away.
+        assert page.createWindow(99) is None
