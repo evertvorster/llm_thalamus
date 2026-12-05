@@ -6,6 +6,7 @@ import json
 import os
 from functools import partial
 from pathlib import Path
+from typing import Any
 
 from PySide6.QtCore import Qt, QSettings, Signal
 from PySide6.QtWidgets import (
@@ -1203,11 +1204,15 @@ class SettingsDialog(QDialog):
             page_size=self._pg_spin.value(),
             pages_displayed=self._pd_spin.value(),
         )
-        tn = self._theme_cb.currentText()
-        if tn == "system":
+        # Keep the choice, resolve only what is drawn.  Storing the resolved
+        # name threw "system" away, which also made _on_system_theme_changed a
+        # no-op: it re-applies only while the file still says "system".
+        chosen_theme = self._theme_cb.currentText()
+        effective_theme = chosen_theme
+        if effective_theme == "system":
             scheme = QApplication.instance().styleHints().colorScheme()
-            tn = "dark" if scheme == Qt.ColorScheme.Dark else "light"
-        tc = THEMES.get(tn)
+            effective_theme = "dark" if scheme == Qt.ColorScheme.Dark else "light"
+        tc = THEMES.get(effective_theme)
         if tc:
             self._chat.set_theme(tc)
 
@@ -1215,7 +1220,7 @@ class SettingsDialog(QDialog):
         pi_settings = self._read_pi_settings()
         new_pi = dict(pi_settings)
         new_pi.update({
-            "theme": tn,
+            "theme": chosen_theme,
             "defaultProvider": self._prov_cb.currentText(),
             "defaultModel": self._mod_cb.currentText(),
             "defaultThinkingLevel": self._tl_cb.currentText(),
@@ -1290,6 +1295,16 @@ class SettingsDialog(QDialog):
         """Apply all pending changes and close."""
         self._apply()
         self.accept()
+
+    def closeEvent(self, event: Any) -> None:
+        """The window's X applies, exactly like "Close & Apply".
+
+        QDialog's default is reject(), which discarded every edit silently —
+        the X looked like "keep what I just set" and was the opposite.  Cancel
+        is still the one explicit way to throw changes away.
+        """
+        self._on_close()
+        event.accept()
 
     # ── helpers ─────────────────────────────────────────────────
 

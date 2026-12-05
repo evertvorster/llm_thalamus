@@ -224,6 +224,7 @@ class MainWindow(QWidget):
 
         # --- chat (full width) ---
         self.chat = ChatRenderer()
+        self._apply_stored_theme()
 
         # Tabs: index 0 is always the live session; the bar hides itself while
         # it is the only tab, so a plain session looks exactly as before.
@@ -783,6 +784,26 @@ class MainWindow(QWidget):
         self.chat.set_show_tools(val)
 
     # ── slots: system theme tracking ────────────────────────────
+
+    def _apply_stored_theme(self, path: Path | None = None) -> None:
+        """Start on the theme the pi settings name, resolving ``system``.
+
+        Until this existed a fresh window always drew on the template default,
+        and a stored "system" choice was re-resolved into dark/light on the way
+        in, so neither survived a restart.
+        """
+        settings_path = path or (Path.home() / ".pi" / "agent" / "settings.json")
+        try:
+            pi = json.loads(settings_path.read_text())
+        except (OSError, json.JSONDecodeError):
+            return
+        name = str(pi.get("theme", "dark"))
+        if name == "system":
+            scheme = QApplication.instance().styleHints().colorScheme()
+            name = "dark" if scheme == Qt.ColorScheme.Dark else "light"
+        theme = THEMES.get(name)
+        if theme:
+            self.chat.set_theme(theme)
 
     def _on_system_theme_changed(self) -> None:
         """Re-apply the system theme when the OS switches dark/light mode."""

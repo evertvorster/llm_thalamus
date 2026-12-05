@@ -2348,7 +2348,13 @@ class ChatRenderer(QWidget):
             theme=self._theme,
             page_controls=page_controls,
         )
-        self._view.setHtml(html, QUrl("file:///"))
+        try:
+            self._view.setHtml(html, QUrl("file:///"))
+        except RuntimeError:
+            # The C++ view can be gone while a queued render is in flight —
+            # widget teardown, or a dialog closing after its renderer died.
+            # There is nothing left to draw into, and that is not an error.
+            return
 
     # ── Stream delta helpers ──────────────────────────────────────
 

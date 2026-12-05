@@ -536,3 +536,65 @@ class TestPricingTab:
         dialog._apply()
         saved = load_schedules(dialog._settings)
         assert any("test-model" in s.models for s in saved)
+
+
+class TestApplyPaths:
+    """"Close & Apply" and the window's X both save; Cancel is the discard."""
+
+    @pytest.fixture
+    def chat(self, qapp):
+        from ui.chat_renderer import ChatRenderer
+
+        renderer = ChatRenderer()
+        yield renderer
+        # Drain queued renders while the view still exists; a timer already
+        # holding the bound method would otherwise fire into a deleted widget.
+        qapp.processEvents()
+        renderer.deleteLater()
+        qapp.processEvents()
+
+    def _dialog(self, chat):
+        from ui.settings_dialog import SettingsDialog
+
+        return SettingsDialog(chat, [], "", None)
+
+    def test_the_window_x_applies_the_page_settings(self, qapp, chat):
+        from PySide6.QtCore import QSettings
+
+        dlg = self._dialog(chat)
+        dlg._pg_spin.setValue(7)
+        dlg._pd_spin.setValue(4)
+
+        dlg.close()  # what a titlebar X does
+
+        assert chat._page_size == 7
+        assert chat._pages_displayed == 4
+        s = QSettings("llm-thalamus", "llm-thalamus")
+        assert int(s.value("renderer/page_size")) == 7
+
+    def test_cancel_still_discards(self, qapp, chat):
+        start = chat._page_size
+        dlg = self._dialog(chat)
+        dlg._pg_spin.setValue(start + 3)
+
+        dlg.reject()
+
+        assert chat._page_size == start
+
+    def test_system_theme_is_stored_as_chosen(self, qapp, chat, tmp_path):
+        import json
+
+        dlg = self._dialog(chat)
+        dlg._pi_settings_path = tmp_path / "settings.json"
+        dlg._pi_settings_path.write_text("{}")
+        index = dlg._theme_cb.findText("system")
+        if index < 0:
+            import pytest
+
+            pytest.skip("no system entry in the theme box")
+        dlg._theme_cb.setCurrentIndex(index)
+
+        dlg._on_close()
+
+        stored = json.loads(dlg._pi_settings_path.read_text())
+        assert stored["theme"] == "system"

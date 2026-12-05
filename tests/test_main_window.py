@@ -492,7 +492,15 @@ class TestStreamingBlocks:
     @pytest.fixture
     def chat(self, qapp):
         from ui.chat_renderer import ChatRenderer
-        return ChatRenderer()
+
+        renderer = ChatRenderer()
+        yield renderer
+        # A render queued with the real bound method survives monkeypatching
+        # _render, and would then run against a view the widget teardown has
+        # already deleted.  Drain the queue while the view is still alive.
+        qapp.processEvents()
+        renderer.deleteLater()
+        qapp.processEvents()
 
     def test_begin_block_creates_addressed_message(self, chat):
         chat.begin_block(1, 0, "reply")
@@ -1470,3 +1478,45 @@ class TestViewerTabs:
             f = tmp_path / name
             f.write_text("<html></html>")
             assert main_window._open_url_in_tab(QUrl.fromLocalFile(str(f))) is None
+
+
+class TestStoredTheme:
+    """A restart must come back on the theme that was chosen."""
+
+    def test_a_stored_theme_is_applied(self, main_window, tmp_path):
+        import json
+
+        from ui.theme import THEMES
+
+        path = tmp_path / "settings.json"
+        path.write_text(json.dumps({"theme": "light"}))
+
+        main_window.chat.set_theme(THEMES["dark"])
+        main_window._apply_stored_theme(path)
+
+        assert main_window.chat._theme == THEMES["light"]
+
+    def test_system_resolves_to_the_current_scheme(self, main_window, tmp_path):
+        import json
+
+        from PySide6.QtCore import Qt
+        from PySide6.QtWidgets import QApplication
+
+        path = tmp_path / "settings.json"
+        path.write_text(json.dumps({"theme": "system"}))
+        scheme = QApplication.instance().styleHints().colorScheme()
+        want = "dark" if scheme == Qt.ColorScheme.Dark else "light"
+
+        main_window._apply_stored_theme(path)
+
+        from ui.theme import THEMES
+
+        assert main_window.chat._theme == THEMES[want]
+
+    def test_a_missing_file_leaves_the_default_alone(self, main_window, tmp_path):
+        from ui.theme import THEMES
+
+        main_window.chat.set_theme(THEMES["dark"])
+        main_window._apply_stored_theme(tmp_path / "absent.json")
+
+        assert main_window.chat._theme == THEMES["dark"]

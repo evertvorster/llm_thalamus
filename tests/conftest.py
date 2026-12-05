@@ -16,6 +16,38 @@ import pytest
 # only ever uses PySide6, so name it rather than let the probe decide.
 os.environ.setdefault("PYTEST_QT_API", "pyside6")
 
+# ── Settings isolation ────────────────────────────────────────────
+
+# The renderer persists pagination and zoom through QSettings("llm-thalamus",
+# "llm-thalamus"), which resolves to the user's real config file.  A test that
+# calls ``ChatRenderer.configure()`` therefore rewrites the settings Evert is
+# using — it did, from 2026-11-22 until this fixture existed.  Point QSettings
+# at a throwaway directory before anything constructs one.
+_SETTINGS_ENV = "XDG_CONFIG_HOME"
+
+_isolation_dir = None
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _isolate_qsettings():
+    global _isolation_dir
+    import tempfile
+
+    from PySide6.QtCore import QSettings
+
+    _isolation_dir = Path(tempfile.mkdtemp(prefix="llm-thalamus-test-config-"))
+    previous = os.environ.get(_SETTINGS_ENV)
+    os.environ[_SETTINGS_ENV] = str(_isolation_dir)  # subprocesses too
+    QSettings.setPath(
+        QSettings.Format.IniFormat, QSettings.Scope.UserScope, str(_isolation_dir)
+    )
+    yield
+    if previous is None:
+        os.environ.pop(_SETTINGS_ENV, None)
+    else:
+        os.environ[_SETTINGS_ENV] = previous
+
+
 # ── Qt teardown ───────────────────────────────────────────────────
 
 @pytest.fixture(scope="session", autouse=True)
