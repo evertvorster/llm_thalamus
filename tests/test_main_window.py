@@ -1556,3 +1556,28 @@ class TestStoredTheme:
         main_window._apply_stored_theme(tmp_path / "absent.json")
 
         assert main_window.chat._theme == THEMES["dark"]
+
+
+class TestContextUsageLabel:
+    """A percentage alone hides how full the window is and how big it is."""
+
+    def _fmt(self, ctx):
+        from ui.main_window import _format_context_usage
+
+        return _format_context_usage(ctx)
+
+    def test_tokens_and_window_are_shown_with_the_percentage(self):
+        text = self._fmt({"tokens": 456200, "contextWindow": 750000, "percent": 60.8})
+
+        assert "456" in text and "750" in text and "61%" in text
+
+    def test_percentage_alone_when_the_window_is_unknown(self):
+        assert self._fmt({"percent": 42}) == "Context: 42%"
+
+    def test_no_usage_renders_a_blank_that_reserves_the_row(self):
+        assert self._fmt(None).strip() == ""
+        assert self._fmt({}).strip() == ""
+
+    def test_numeric_strings_are_accepted(self):
+        # pi has sent these as strings before; the label must not crash on it.
+        assert "61%" in self._fmt({"tokens": "456200", "contextWindow": "750000", "percent": "60.8"})

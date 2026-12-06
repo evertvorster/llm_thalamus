@@ -2262,15 +2262,7 @@ class MainWindow(QWidget):
                     self._tokens_label.setText(" ".join(parts))
                 else:
                     self._tokens_label.setText("\u00a0")
-            ctx = data.get("contextUsage")
-            if isinstance(ctx, dict) and ctx.get("contextWindow"):
-                pct = ctx.get("percent")
-                if pct is not None:
-                    self._context_label.setText(f"Context: {float(pct):.0f}%")
-                else:
-                    self._context_label.setText("\u00a0")
-            else:
-                self._context_label.setText("\u00a0")
+            self._context_label.setText(_format_context_usage(data.get("contextUsage")))
             try:
                 cost = float(data.get("cost") or 0)
             except (TypeError, ValueError):
@@ -2493,6 +2485,34 @@ def _cache_hit(uncached_input: int, cached: int) -> str:
     if not cached or not total:
         return ""
     return f"({100 * cached / total:.0f}%)"
+
+
+def _format_context_usage(ctx: Any) -> str:
+    """Render pi's context usage as tokens of the window, not just a percentage.
+
+    A bare percentage hides the two numbers that matter — how full the window is
+    and how big it is — and the panel already has the space for both. Falls back
+    to the percentage alone when pi reports no window size.
+    """
+    if not isinstance(ctx, dict):
+        return "\u00a0"
+    pct = ctx.get("percent")
+    tokens = ctx.get("tokens")
+    window = ctx.get("contextWindow")
+    try:
+        tokens_n = int(tokens) if tokens is not None else None
+        window_n = int(window) if window is not None else None
+    except (TypeError, ValueError):
+        tokens_n = window_n = None
+
+    if tokens_n is not None and window_n:
+        text = f"Context: {_fmt_tokens(tokens_n)} / {_fmt_tokens(window_n)}"
+        if pct is not None:
+            text += f" ({float(pct):.0f}%)"
+        return text
+    if pct is not None:
+        return f"Context: {float(pct):.0f}%"
+    return "\u00a0"
 
 
 def _fmt_tokens(count: int) -> str:
