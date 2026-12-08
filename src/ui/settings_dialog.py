@@ -1228,6 +1228,8 @@ class SettingsDialog(QDialog):
             "quietStartup": self._quiet_cb.isChecked(),
             "defaultProjectTrust": self._trust_cb.currentText(),
             "compaction": {
+                # Keep keys this dialog does not edit (e.g. modelOverrides).
+                **pi_settings.get("compaction", {}),
                 "enabled": self._comp_en.isChecked(),
                 "reserveTokens": self._cr_spin.value(),
                 "keepRecentTokens": self._ck_spin.value(),
