@@ -29,6 +29,7 @@ from PySide6.QtWidgets import (
     QScrollArea,
     QSpinBox,
     QTabWidget,
+    QTableWidget,
     QTreeWidget,
     QTreeWidgetItem,
     QVBoxLayout,
@@ -128,6 +129,12 @@ _STT_MODEL_INFO: dict[str, tuple[str, str]] = {
 
 
 # ── Spin-row builder ──────────────────────────────────────────────
+
+
+# pi validates these token ranges; the global controls and the per-model rows
+# must agree, so they are stated once.
+RESERVE_RANGE = (1024, 131072)
+KEEP_RECENT_RANGE = (1024, 262144)
 
 
 def _sr(label: str, cur: int, mn: int, mx: int) -> tuple[QHBoxLayout, QSpinBox]:
@@ -325,13 +332,55 @@ class SettingsDialog(QDialog):
         self._comp_en.setChecked(bool(comp.get("enabled", True)))
         cl.addWidget(self._comp_en)
         cr_l, self._cr_spin = _sr(
-            "Reserve tokens:", int(comp.get("reserveTokens", 16384)), 1024, 131072,
+            "Reserve tokens:", int(comp.get("reserveTokens", 16384)), *RESERVE_RANGE,
         )
         cl.addLayout(cr_l)
         ck_l, self._ck_spin = _sr(
-            "Keep recent tokens:", int(comp.get("keepRecentTokens", 20000)), 1024, 262144,
+            "Keep recent tokens:", int(comp.get("keepRecentTokens", 20000)),
+            *KEEP_RECENT_RANGE,
         )
         cl.addLayout(ck_l)
+
+        # Per-model overrides — pi keys these by exact "provider/modelId" and
+        # resolves each field separately against the ordinary values above.
+        ov_title = QLabel("Per-model overrides")
+        ov_font = ov_title.font()
+        ov_font.setBold(True)
+        ov_title.setFont(ov_font)
+        cl.addWidget(ov_title)
+
+        self._ov_table = QTableWidget(0, 3)
+        self._ov_table.setHorizontalHeaderLabels(
+            ["Model", "Reserve tokens", "Keep recent tokens"]
+        )
+        self._ov_table.verticalHeader().setVisible(False)
+        self._ov_table.setMinimumHeight(90)
+        self._ov_table.horizontalHeader().setSectionResizeMode(
+            0, QHeaderView.ResizeMode.Stretch
+        )
+        cl.addWidget(self._ov_table)
+
+        ov_btns = QHBoxLayout()
+        ov_add = QPushButton("Add model")
+        ov_remove = QPushButton("Remove")
+        ov_add.clicked.connect(lambda: self._add_override_row())
+        ov_remove.clicked.connect(self._on_override_remove)
+        ov_btns.addWidget(ov_add)
+        ov_btns.addWidget(ov_remove)
+        ov_btns.addStretch()
+        cl.addLayout(ov_btns)
+
+        overrides = comp.get("modelOverrides", {})
+        if isinstance(overrides, dict):
+            for model_key, spec in overrides.items():
+                if not isinstance(spec, dict):
+                    continue  # a malformed entry is skipped, never a crash
+                self._add_override_row(
+                    str(model_key),
+                    spec.get("reserveTokens"),
+                    spec.get("keepRecentTokens"),
+                )
+
         bl.addWidget(cg)
 
         # Retry group
@@ -385,9 +434,7 @@ class SettingsDialog(QDialog):
             self._models_tree.addTopLevelItem(header)
 
             for m in sorted(group, key=lambda x: x["name"].lower()):
-                ctx_str = (
-                    f"{m['contextWindow'] // 1000}K" if m["contextWindow"] else "?"
-                )
+                ctx_str = self._ctx_k(m.get("contextWindow", 0))
                 label = f"  {m['name']}  ({ctx_str} ctx)"
                 item = QTreeWidgetItem([label])
                 item.setFlags(
@@ -1219,6 +1266,22 @@ class SettingsDialog(QDialog):
         # Build new pi settings
         pi_settings = self._read_pi_settings()
         new_pi = dict(pi_settings)
+
+        # Per-model compaction overrides. An empty table removes the key rather
+        # than writing an empty dict, so pi falls back to the ordinary values.
+        overrides = self._collect_overrides()
+        comp_new: dict[str, Any] = {
+            # Keep keys this dialog does not edit (unknown future keys).
+            **pi_settings.get("compaction", {}),
+            "enabled": self._comp_en.isChecked(),
+            "reserveTokens": self._cr_spin.value(),
+            "keepRecentTokens": self._ck_spin.value(),
+        }
+        if overrides:
+            comp_new["modelOverrides"] = overrides
+        else:
+            comp_new.pop("modelOverrides", None)
+
         new_pi.update({
             "theme": chosen_theme,
             "defaultProvider": self._prov_cb.currentText(),
@@ -1227,13 +1290,7 @@ class SettingsDialog(QDialog):
             "hideThinkingBlock": self._hide_cb.isChecked(),
             "quietStartup": self._quiet_cb.isChecked(),
             "defaultProjectTrust": self._trust_cb.currentText(),
-            "compaction": {
-                # Keep keys this dialog does not edit (e.g. modelOverrides).
-                **pi_settings.get("compaction", {}),
-                "enabled": self._comp_en.isChecked(),
-                "reserveTokens": self._cr_spin.value(),
-                "keepRecentTokens": self._ck_spin.value(),
-            },
+            "compaction": comp_new,
             "retry": {
                 "enabled": self._ret_en.isChecked(),
                 "maxRetries": self._rm_spin.value(),
@@ -1309,6 +1366,87 @@ class SettingsDialog(QDialog):
         event.accept()
 
     # ── helpers ─────────────────────────────────────────────────
+
+    # ── per-model compaction overrides ──────────────────────────
+
+    @staticmethod
+    def _model_key(model: dict) -> str:
+        """pi keys modelOverrides by exact "provider/modelId"."""
+        return f"{model.get('provider', '')}/{model.get('id', '')}"
+
+    @staticmethod
+    def _ctx_k(ctx: Any) -> str:
+        """Context window as pi's model lists show it: 1000K, or ? when unknown."""
+        return f"{int(ctx) // 1000}K" if ctx else "?"
+
+    @staticmethod
+    def _int_or(value: Any, default: int) -> int:
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            return default
+
+    def _add_override_row(
+        self, model_key: str | None = None, reserve: Any = None, keep: Any = None
+    ) -> None:
+        """Append one override row, pre-selecting `model_key` when given."""
+        row = self._ov_table.rowCount()
+        self._ov_table.insertRow(row)
+
+        combo = QComboBox()
+        for model in self._available_models:
+            key = self._model_key(model)
+            ctx = self._int_or(model.get("contextWindow", 0), 0)
+            combo.addItem(f"{key}  ({self._ctx_k(ctx)} ctx)", key)
+        if model_key:
+            idx = combo.findData(model_key)
+            if idx < 0:
+                # A model that is no longer listed still keeps its entry:
+                # dropping it here would delete the setting on the next save.
+                combo.addItem(model_key, model_key)
+                idx = combo.count() - 1
+            combo.setCurrentIndex(idx)
+        self._ov_table.setCellWidget(row, 0, combo)
+
+        reserve_spin = QSpinBox()
+        reserve_spin.setRange(*RESERVE_RANGE)
+        reserve_spin.setValue(self._int_or(reserve, self._cr_spin.value()))
+        self._ov_table.setCellWidget(row, 1, reserve_spin)
+
+        keep_spin = QSpinBox()
+        keep_spin.setRange(*KEEP_RECENT_RANGE)
+        keep_spin.setValue(self._int_or(keep, self._ck_spin.value()))
+        self._ov_table.setCellWidget(row, 2, keep_spin)
+
+    def _on_override_remove(self) -> None:
+        """Drop the selected row, or the last one when nothing is selected."""
+        row = self._ov_table.currentRow()
+        if row < 0 and self._ov_table.rowCount():
+            row = self._ov_table.rowCount() - 1
+        if row >= 0:
+            self._ov_table.removeRow(row)
+
+    def _collect_overrides(self) -> dict[str, dict[str, int]]:
+        """Read the override table back into pi's modelOverrides shape."""
+        overrides: dict[str, dict[str, int]] = {}
+        for row in range(self._ov_table.rowCount()):
+            combo = self._ov_table.cellWidget(row, 0)
+            reserve = self._ov_table.cellWidget(row, 1)
+            keep = self._ov_table.cellWidget(row, 2)
+            if not (
+                isinstance(combo, QComboBox)
+                and isinstance(reserve, QSpinBox)
+                and isinstance(keep, QSpinBox)
+            ):
+                continue
+            key = str(combo.currentData() or "")
+            if not key or key in overrides:
+                continue  # first row wins when a model is listed twice
+            overrides[key] = {
+                "reserveTokens": reserve.value(),
+                "keepRecentTokens": keep.value(),
+            }
+        return overrides
 
     def _read_pi_settings(self) -> dict:
         try:

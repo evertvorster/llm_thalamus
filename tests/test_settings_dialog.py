@@ -331,6 +331,110 @@ class TestEnabledModels:
 
 
 # ═══════════════════════════════════════════════════════════════════
+#  Compaction — per-model overrides
+# ═══════════════════════════════════════════════════════════════════
+
+
+class TestCompactionOverrides:
+    """compaction.modelOverrides: render, edit, and write back."""
+
+    def _dialog_with_overrides(self, chat_renderer, pi_settings, compaction=None):
+        from ui.settings_dialog import SettingsDialog
+
+        pi_path, cfg, models = pi_settings
+        cfg = dict(cfg)
+        cfg["compaction"] = compaction if compaction is not None else {
+            "enabled": True,
+            "reserveTokens": 19661,
+            "keepRecentTokens": 13107,
+            "modelOverrides": {
+                "deepseek/deepseek-v4-flash": {
+                    "reserveTokens": 50000,
+                    "keepRecentTokens": 250000,
+                },
+            },
+        }
+        pi_path.write_text(json.dumps(cfg))
+
+        dlg = SettingsDialog(
+            chat=chat_renderer,
+            available_models=models,
+            bridge_config_dir="",
+            stt_backend=None,
+        )
+        return dlg, pi_path
+
+    def test_renders_stored_override(self, chat_renderer, pi_settings):
+        """A stored override appears as one row with its two values."""
+        dlg, _ = self._dialog_with_overrides(chat_renderer, pi_settings)
+        try:
+            assert dlg._ov_table.rowCount() == 1
+            combo = dlg._ov_table.cellWidget(0, 0)
+            assert combo.currentData() == "deepseek/deepseek-v4-flash"
+            assert dlg._ov_table.cellWidget(0, 1).value() == 50000
+            assert dlg._ov_table.cellWidget(0, 2).value() == 250000
+        finally:
+            dlg.close()
+
+    def test_add_remove_and_save(self, chat_renderer, pi_settings):
+        """Editing the table rewrites modelOverrides and nothing else."""
+        dlg, pi_path = self._dialog_with_overrides(chat_renderer, pi_settings)
+        try:
+            dlg._add_override_row("deepseek/deepseek-v4-pro", 64000, 100000)
+            dlg._ov_table.setCurrentCell(0, 0)
+            dlg._on_override_remove()
+            assert dlg._ov_table.rowCount() == 1
+
+            dlg._apply()
+            saved = json.loads(pi_path.read_text())
+            assert saved["compaction"]["modelOverrides"] == {
+                "deepseek/deepseek-v4-pro": {
+                    "reserveTokens": 64000,
+                    "keepRecentTokens": 100000,
+                },
+            }
+            # the global values and the other keys are untouched
+            assert saved["compaction"]["reserveTokens"] == 19661
+            assert saved["compaction"]["keepRecentTokens"] == 13107
+            assert saved["compaction"]["enabled"] is True
+            assert saved["theme"] == "light"  # untouched keys keep their value
+        finally:
+            dlg.close()
+
+    def test_removing_all_drops_the_key(self, chat_renderer, pi_settings):
+        """No rows means no modelOverrides key, not an empty dict."""
+        dlg, pi_path = self._dialog_with_overrides(chat_renderer, pi_settings)
+        try:
+            dlg._ov_table.setCurrentCell(0, 0)
+            dlg._on_override_remove()
+            dlg._apply()
+            saved = json.loads(pi_path.read_text())
+            assert "modelOverrides" not in saved["compaction"]
+        finally:
+            dlg.close()
+
+    def test_unlisted_model_entry_is_kept(self, chat_renderer, pi_settings):
+        """An override for a model that is not in the catalog survives a save."""
+        dlg, pi_path = self._dialog_with_overrides(
+            chat_renderer,
+            pi_settings,
+            compaction={"modelOverrides": {"ghost/model": {"reserveTokens": 70000}}},
+        )
+        try:
+            assert dlg._ov_table.rowCount() == 1
+            assert dlg._ov_table.cellWidget(0, 0).currentData() == "ghost/model"
+            dlg._apply()
+            saved = json.loads(pi_path.read_text())
+            assert saved["compaction"]["modelOverrides"]["ghost/model"] == {
+                "reserveTokens": 70000,
+                # omitted in the file, so it takes the global default on save
+                "keepRecentTokens": 20000,
+            }
+        finally:
+            dlg.close()
+
+
+# ═══════════════════════════════════════════════════════════════════
 #  Pricing tab
 # ═══════════════════════════════════════════════════════════════════
 
@@ -553,15 +657,15 @@ class TestApplyPaths:
         renderer.deleteLater()
         qapp.processEvents()
 
-    def _dialog(self, chat):
+    def _dialog(self, chat, models):
         from ui.settings_dialog import SettingsDialog
 
-        return SettingsDialog(chat, [], "", None)
+        return SettingsDialog(chat, models, "", None)
 
-    def test_the_window_x_applies_the_page_settings(self, qapp, chat):
+    def test_the_window_x_applies_the_page_settings(self, qapp, chat, pi_settings):
         from PySide6.QtCore import QSettings
 
-        dlg = self._dialog(chat)
+        dlg = self._dialog(chat, pi_settings[2])
         dlg._pg_spin.setValue(7)
         dlg._pd_spin.setValue(4)
 
@@ -572,19 +676,19 @@ class TestApplyPaths:
         s = QSettings("llm-thalamus", "llm-thalamus")
         assert int(s.value("renderer/page_size")) == 7
 
-    def test_cancel_still_discards(self, qapp, chat):
+    def test_cancel_still_discards(self, qapp, chat, pi_settings):
         start = chat._page_size
-        dlg = self._dialog(chat)
+        dlg = self._dialog(chat, pi_settings[2])
         dlg._pg_spin.setValue(start + 3)
 
         dlg.reject()
 
         assert chat._page_size == start
 
-    def test_system_theme_is_stored_as_chosen(self, qapp, chat, tmp_path):
+    def test_system_theme_is_stored_as_chosen(self, qapp, chat, tmp_path, pi_settings):
         import json
 
-        dlg = self._dialog(chat)
+        dlg = self._dialog(chat, pi_settings[2])
         dlg._pi_settings_path = tmp_path / "settings.json"
         dlg._pi_settings_path.write_text("{}")
         index = dlg._theme_cb.findText("system")
