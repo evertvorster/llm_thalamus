@@ -368,6 +368,8 @@ truncated:
   `Agent work — continued (41–80 of 120 tool calls)`.
 - A single call whose own result still exceeds the budget has that result
   divided across parts, each labelled `Read: foo.rs · part 2/3`.
+- Work with no turn after it yet renders as a bubble of its own, and is
+  divided the same way — it is a page like any other, so it obeys the budget.
 
 Splitting happens on the data, never inside rendered HTML, and the invariant to
 keep is that the parts' bodies concatenated are exactly what went in.
@@ -422,10 +424,17 @@ title count is recomputed in the page, since no render will come along to fix
 it.
 
 A document that loads while a tool is printing is older than the model, so the
-load callback writes every recent card into it (`_sync_running_tools`); a
+load callback writes the page's own cards into it (`_sync_tool_cards`); a
 missing card is created there rather than by asking for another render, which
-is what would put the page back into a reload loop.  Same turn, same
-measurement: **0 page loads**, and the same DOM as a full render.
+is what would put the page back into a reload loop.  Two limits on that write,
+both learned the hard way: **only while the turn is live**, and **only the
+cards on the shown page** — the newest cards of the transcript belong to the
+live tail, and writing them into an older page showed page 1 of a session the
+cards from its last page.  A card written in place also moves the page when the
+message no longer fits it, rather than landing on the page it left.
+
+Same turn, same measurement: **0 page loads**, and the same DOM as a full
+render.
 
 #### 3.5 Toggle state is ephemeral
 

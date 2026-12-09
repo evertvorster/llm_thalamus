@@ -29,7 +29,7 @@ from ui.chat_renderer import (
     _split_out_code_fences,
     _summary_from_args,
     format_content_to_html,
-    messages_to_html,
+    message_units,
 )
 
 
@@ -314,24 +314,24 @@ class TestExtractResultText:
 
 class TestMessagesToHtmlEmpty:
     def test_empty_list(self):
-        html = messages_to_html([])
+        html = _html([])
         assert html == ""
 
     def test_only_non_turns(self):
-        html = messages_to_html([{"kind": "thinking", "text": "hmm"}])
+        html = _html([{"kind": "thinking", "text": "hmm"}])
         assert html != ""
         assert "hmm" in html
 
 
 class TestMessagesToHtmlUserTurn:
     def test_user_message(self, sample_turns):
-        html = messages_to_html(sample_turns[:1])
+        html = _html(sample_turns[:1])
         assert "message-row user" in html
         assert "bubble user" in html
         assert "Hello!" in html
 
     def test_multiple_turns(self, sample_turns):
-        html = messages_to_html(sample_turns)
+        html = _html(sample_turns)
         assert "Hello!" in html
         assert "Hi there!" in html
         assert "image" in html
@@ -339,7 +339,7 @@ class TestMessagesToHtmlUserTurn:
 
 class TestMessagesToHtmlAssistantTurn:
     def test_assistant_message(self):
-        html = messages_to_html([{"kind": "turn", "role": "you", "content": "Response"}])
+        html = _html([{"kind": "turn", "role": "you", "content": "Response"}])
         assert "message-row assistant" in html
         assert "bubble assistant" in html
         assert "Response" in html
@@ -347,14 +347,14 @@ class TestMessagesToHtmlAssistantTurn:
 
 class TestMessagesToHtmlThinking:
     def test_thinking_rendered(self):
-        html = messages_to_html([
+        html = _html([
             {"kind": "thinking", "text": "Reasoning step…", "expanded": False},
         ])
         assert "Reasoning step" in html
         assert "Thinking" in html
 
     def test_thinking_hidden_when_show_thinking_false(self):
-        html = messages_to_html(
+        html = _html(
             [{"kind": "thinking", "text": "hidden", "expanded": False}],
             show_thinking=False,
         )
@@ -363,14 +363,14 @@ class TestMessagesToHtmlThinking:
 
 class TestMessagesToHtmlToolStack:
     def test_tool_rendered(self):
-        html = messages_to_html([{
+        html = _html([{
             "kind": "tool_stack",
             "items": [{"tool_name": "bash", "args": {"command": "ls"}}],
         }])
         assert "Bash:" in html or "bash" in html
 
     def test_tool_hidden_when_show_tools_false(self):
-        html = messages_to_html(
+        html = _html(
             [{"kind": "tool_stack", "items": [{"tool_name": "bash"}]}],
             show_tools=False,
         )
@@ -382,7 +382,7 @@ class TestAgentWorkAttachesToTurn:
     strip — it does not get a row of its own."""
 
     def test_work_before_a_turn_lands_in_that_bubble(self, sample_agent_work):
-        html = messages_to_html(sample_agent_work)
+        html = _html(sample_agent_work)
         # Both replies carry icons...
         assert html.count("has-icons") == 2
         # ...and no agent-work block is a row of its own any more.  The sections
@@ -391,7 +391,7 @@ class TestAgentWorkAttachesToTurn:
         assert '<div class="message-row agent-work"' not in html
 
     def test_icon_badges_name_each_category(self, sample_agent_work):
-        html = messages_to_html(sample_agent_work)
+        html = _html(sample_agent_work)
         assert 'data-target="thinking"' in html
         assert 'data-target="tool_stack"' in html
         assert html.count("bubble-icon-count") >= 4
@@ -401,7 +401,7 @@ class TestAgentWorkAttachesToTurn:
             {"kind": "thinking", "text": "Reasoning"},
             {"kind": "tool_stack", "items": [{"tool_name": "bash"}]},
         ]
-        html = messages_to_html(msgs)
+        html = _html(msgs)
         assert '<div class="message-row agent-work"' in html
         assert "Reasoning" in html
         # Tool names are capitalized by the renderer
@@ -409,19 +409,19 @@ class TestAgentWorkAttachesToTurn:
         assert "has-icons" not in html
 
     def test_turns_are_still_separate_bubbles(self, sample_agent_work):
-        html = messages_to_html(sample_agent_work)
+        html = _html(sample_agent_work)
         assert html.count("List files") == 1
         assert html.count("Read that file") == 1
 
     def test_show_flags_drop_a_category(self, sample_agent_work):
-        html = messages_to_html(sample_agent_work, show_thinking=False)
+        html = _html(sample_agent_work, show_thinking=False)
         assert 'data-target="thinking"' not in html
         assert 'data-target="tool_stack"' in html
 
     def test_strip_reserve_does_not_grow_with_categories(self, sample_agent_work):
         """The icons stack vertically under the Copy button, so one slot covers
         the strip however many categories a turn has."""
-        html = messages_to_html(sample_agent_work)
+        html = _html(sample_agent_work)
         assert f"padding-right: {_icon_strip_reserve()}px" in html
 
 
@@ -456,7 +456,7 @@ class TestItemCollapse:
         ).count("aw-tool-collapsed") == 3
 
     def test_live_trailing_work_keeps_the_tail_open(self):
-        html = messages_to_html(self.MSGS, live=True)
+        html = _html(self.MSGS, live=True)
         # One of two thinking blocks open, one of three tool cards open.
         assert html.count("aw-thinking-collapsed") == 1
         assert html.count("aw-tool-collapsed") == 2
@@ -464,7 +464,7 @@ class TestItemCollapse:
         assert 'class="aw-thinking">' in html
 
     def test_not_live_collapses_the_trailing_work_too(self):
-        html = messages_to_html(self.MSGS)
+        html = _html(self.MSGS)
         assert html.count("aw-thinking-collapsed") == 2
         assert html.count("aw-tool-collapsed") == 3
 
@@ -472,7 +472,7 @@ class TestItemCollapse:
         """Once the reply starts the work moves into its icon strip as a
         collapsed list — one line per item, openable individually."""
         msgs = self.MSGS + [{"kind": "turn", "role": "you", "content": "Done"}]
-        html = messages_to_html(msgs, live=True)
+        html = _html(msgs, live=True)
         assert html.count("has-icons") == 1
         assert html.count("aw-thinking-collapsed") == 2
         assert html.count("aw-tool-collapsed") == 3
@@ -496,7 +496,7 @@ class TestCategorySections:
             {"kind": "thinking", "text": "First line of the second block.\nmore"},
             {"kind": "turn", "role": "you", "content": "done"},
         ]
-        html = messages_to_html(msgs)
+        html = _html(msgs)
         titles = re.findall(
             r'class="aw-thinking-title"[^>]*>(.*?)</div>', html, re.S)
         assert titles == [
@@ -513,7 +513,7 @@ class TestCategorySections:
             {"kind": "thinking", "text": "word " * 40},
             {"kind": "turn", "role": "you", "content": "done"},
         ]
-        html = messages_to_html(msgs)
+        html = _html(msgs)
         assert "\u2026" in html
 
     MIXED = [
@@ -635,12 +635,12 @@ class TestStreamingAnchors:
     }]
 
     def test_live_reply_is_rendered_with_the_delta_anchor(self):
-        html = messages_to_html(self.REPLY, live_blocks=frozenset({(7, 0)}))
+        html = _html(self.REPLY, live_blocks=frozenset({(7, 0)}))
         assert 'id="blk-7-0"' in html
         assert "half a sentence" in html
 
     def test_settled_reply_has_no_anchor(self):
-        html = messages_to_html(self.REPLY, live_blocks=frozenset())
+        html = _html(self.REPLY, live_blocks=frozenset())
         assert "blk-7-0" not in html
 
     def test_live_thinking_is_rendered_with_the_delta_anchor(self):
@@ -655,7 +655,7 @@ class TestStreamingAnchors:
         """The id has to be the one ``_append_block_delta_js`` builds, or the
         two halves of the streaming path disagree — which is exactly how this
         broke: the render emitted ``assistant-stream-content``."""
-        html = messages_to_html(self.REPLY, live_blocks=frozenset({(7, 0)}))
+        html = _html(self.REPLY, live_blocks=frozenset({(7, 0)}))
         assert "assistant-stream-content" not in html
         assert 'id="blk-7-0"' in html
 
@@ -704,7 +704,7 @@ class TestNestedToolsAndIconOnlyTurns:
             {"kind": "thinking", "text": "hmm"},
             {"kind": "turn", "role": "you", "content": ""},
         ]
-        html = messages_to_html(msgs)
+        html = _html(msgs)
         assert "has-icons" in html
         assert "icons-only" in html
 
@@ -714,13 +714,13 @@ class TestNestedToolsAndIconOnlyTurns:
             {"kind": "thinking", "text": "hmm"},
             {"kind": "turn", "role": "you", "content": "answer"},
         ]
-        html = messages_to_html(msgs)
+        html = _html(msgs)
         assert "has-icons" in html
         assert "icons-only" not in html
 
     def test_a_turn_with_neither_prose_nor_work_is_plain(self):
         msgs = [{"kind": "turn", "role": "you", "content": ""}]
-        html = messages_to_html(msgs)
+        html = _html(msgs)
         assert "has-icons" not in html
         assert "icons-only" not in html
 
@@ -819,7 +819,7 @@ class TestSecurityEscaping:
 
     def test_html_in_tool_argument_is_escaped(self):
         """Tool args with HTML content should be escaped in agent-work bubbles."""
-        html = messages_to_html([{
+        html = _html([{
             "kind": "tool_stack",
             "items": [{
                 "tool_name": "bash",
@@ -834,7 +834,7 @@ class TestSecurityEscaping:
         The inner content bubble is rendered via format_content_to_html
         which allows HTML. Proper XSS prevention is at the Qt/WebEngine
         level (CSP headers via QWebEngineSettings)."""
-        html = messages_to_html([{
+        html = _html([{
             "kind": "turn", "role": "human",
             "content": "<img src=x onerror=alert(1)>",
         }])
@@ -864,7 +864,7 @@ class TestEdgeCases:
         assert "🎤" in html
 
     def test_newlines_in_message(self):
-        html = messages_to_html([{
+        html = _html([{
             "kind": "turn", "role": "human",
             "content": "line1\nline2\nline3",
         }])
@@ -873,7 +873,7 @@ class TestEdgeCases:
 
     def test_none_content(self):
         """messages_to_html should handle None content gracefully."""
-        html = messages_to_html([{
+        html = _html([{
             "kind": "turn", "role": "human",
             "content": None,
         }])
@@ -881,7 +881,7 @@ class TestEdgeCases:
         assert html is not None
 
     def test_empty_messages(self):
-        html = messages_to_html([])
+        html = _html([])
         assert html == ""
 
 
@@ -943,3 +943,60 @@ class TestImageLinks:
 
         assert "<a class" not in html
         assert "&lt;img" in html
+
+
+class TestDividingOversizedBubbles:
+    """A bubble bigger than a page is divided, never truncated."""
+
+    def test_work_with_no_turn_yet_is_divided_too(self):
+        from ui.chat_renderer import _encoded_len
+
+        msgs = [
+            {"kind": "turn", "role": "human", "content": "go"},
+            {"kind": "tool_stack", "stack_id": "s1", "items": [{
+                "tool_call_id": "t1", "tool_name": "read",
+                "args": {"path": "/x"}, "status": "ok", "result": "z" * 60000,
+            }]},
+        ]
+        units = message_units(msgs, budget=20_000)
+
+        assert len(units) > 2
+        assert all(_encoded_len(html) <= 20_000 for _key, html in units)
+        # Every character of the output is still on the page, exactly once.
+        assert "\n".join(html for _k, html in units).count("z") == 60000
+
+    def test_a_huge_thinking_block_is_divided(self):
+        from ui.chat_renderer import _encoded_len
+
+        msgs = [
+            {"kind": "turn", "role": "human", "content": "go"},
+            {"kind": "thinking", "text": "y" * 60000, "expanded": False},
+            {"kind": "turn", "role": "you", "content": "hi"},
+        ]
+        units = message_units(msgs, budget=20_000)
+
+        html = "\n".join(h for _k, h in units)
+        assert "part 1/" in html
+        # The block's own body, not its one-line preview: every character is
+        # still there, across the parts.
+        bodies = re.findall(r'<div class="aw-thinking-body"[^>]*>(.*?)</div>', html, re.S)
+        assert "".join(bodies).count("y") == 60000
+        assert all(_encoded_len(h) <= 20_000 for _k, h in units)
+
+
+def _html(messages, live_blocks=frozenset(), page_start=0, page_end=None,
+          show_thinking=True, show_tools=True, live=False):
+    """Test convenience: the document order a page is written in."""
+    return "\n".join(
+        html for _key, html in reversed(
+            message_units(
+                messages,
+                start=page_start,
+                end=page_end,
+                live_blocks=live_blocks,
+                show_thinking=show_thinking,
+                show_tools=show_tools,
+                live=live,
+            )
+        )
+    )

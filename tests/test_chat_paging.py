@@ -84,6 +84,15 @@ def settle(chat) -> None:
     raise AssertionError("renderer never settled")
 
 
+def relax(chat) -> None:
+    """Finish any pending load without demanding that one started."""
+    from PySide6.QtWidgets import QApplication
+
+    if chat._loading:
+        chat._on_load_finished(True)
+    QApplication.processEvents()
+
+
 def page_bytes_for(chat, bubbles: int, size: int) -> int:
     """A budget that holds *bubbles* of *size* encoded bytes."""
     return chat._doc_overhead + bubbles * size + 1
@@ -361,6 +370,100 @@ class TestToolCardsAreWrittenNotRendered:
         html = "\n".join(u[1] for u in chat._units)
         titles = re.findall(r"agent-work-title[^>]*>([^<]*)", html)
         assert titles == ["Agent work (4)"]
+
+
+class TestTheLoadedPageKeepsToItself:
+    """The load-time card sync writes into the page on screen.  It used to take
+    the newest cards of the whole transcript, so page 1 of a 24-page session
+    showed the last page's cards."""
+
+    def _transcript(self, chat):
+        chat.configure(page_bytes=page_bytes_for(chat, 1, 4000))
+        settle(chat)
+        chat.begin_batch()
+        for i in range(3):
+            chat.add_turn("human", f"q{i} " + "x" * 3000)
+            cid = f"old{i}"
+            chat.upsert_tool_event(cid, {
+                "event_type": "tool_call", "tool_call_id": cid,
+                "tool_name": "bash", "args": {"command": f"s{i}"},
+            })
+            chat.upsert_tool_event(cid, {
+                "event_type": "tool_result", "tool_call_id": cid,
+                "tool_name": "bash", "result": f"done {i}", "ok": True,
+            })
+            chat.add_turn("you", f"a{i} " + "y" * 3000)
+        chat.end_batch()
+        settle(chat)
+
+    def test_an_older_page_gets_no_cards_from_the_end(self, chat):
+        self._transcript(chat)
+        assert chat._total_pages() > 2
+        chat._on_navigate_page(0)
+        settle(chat)
+        chat._view.page().js.clear()
+
+        chat._sync_tool_cards()
+
+        assert chat._view.page().js == [], "an older page must not be touched"
+
+    def test_the_live_page_gets_its_own_cards(self, chat):
+        self._transcript(chat)
+        chat.set_turn_live(True)
+        chat.upsert_tool_event("live", {
+            "event_type": "tool_call", "tool_call_id": "live",
+            "tool_name": "bash", "args": {"command": "make"},
+        })
+        settle(chat)
+        assert chat._page_index == chat._total_pages() - 1
+        chat._view.page().js.clear()
+
+        chat._sync_tool_cards()
+
+        emitted = "\n".join(chat._view.page().js)
+        assert "tool-live" in emitted
+        assert "tool-old2" not in emitted, "another page's card"
+
+
+class TestTheBudgetIsAHardBound:
+    def test_a_lower_budget_re_splits_what_was_built(self, chat):
+        """Bubbles are divided to the budget they were built under."""
+        from ui.chat_renderer import _MAX_PAGE_BYTES
+
+        chat.configure(page_bytes=_MAX_PAGE_BYTES)
+        relax(chat)
+        chat.add_turn("human", "read it")
+        chat.upsert_tool_event("t1", {
+            "event_type": "tool_call", "tool_call_id": "t1",
+            "tool_name": "read", "args": {"path": "/tmp/big"},
+        })
+        chat.upsert_tool_event("t1", {
+            "event_type": "tool_result", "tool_call_id": "t1",
+            "tool_name": "read", "result": "z" * 300_000, "ok": True,
+        })
+        chat.add_turn("you", "that was big")
+        assert max(u[2] for u in chat._units) > 100_000
+
+        chat.configure(page_bytes=64 * 1024)
+
+        budget = chat._content_budget()
+        for page in chat._layout():
+            assert sum(chat._units[u][2] for u in page) <= budget
+
+    def test_a_stored_budget_above_the_ceiling_is_clamped(self, qapp):
+        from PySide6.QtCore import QSettings
+
+        from ui.chat_renderer import ChatRenderer, _MAX_PAGE_BYTES
+
+        settings = QSettings("llm-thalamus", "llm-thalamus")
+        settings.setValue("renderer/page_bytes", 5_000_000)
+        settings.sync()
+        try:
+            renderer = ChatRenderer()
+            assert renderer._page_bytes == _MAX_PAGE_BYTES
+        finally:
+            settings.remove("renderer/page_bytes")
+            settings.sync()
 
 
 # ═══════════════════════════════════════════════════════════════════

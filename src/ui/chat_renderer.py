@@ -5,7 +5,7 @@ Architecture
 ────────────
 Two-layer design:
 
-  1. Pure functions        — ``messages_to_html()`` and module-level helpers.
+  1. Pure functions        — ``message_units()`` and module-level helpers.
      No Qt imports, no side effects.  Convert a slice of ``_messages[]``
      into inner HTML.
 
@@ -1719,20 +1719,33 @@ def message_units(
             lead, keep_last_open=live, live_blocks=live_blocks
         )
         if bubble:
-            units.append((end - 1, bubble))
+            if budget is not None and _encoded_len(bubble) > budget:
+                # Work with no turn after it yet is a bubble of its own, and
+                # it obeys the budget like any other.
+                parts = _split_bubble(
+                    None, lead, budget=budget,
+                    live_blocks=live_blocks, live=live,
+                )
+                units.extend((end - 1, part) for part in parts)
+            else:
+                units.append((end - 1, bubble))
 
     return units
 
 
 def _split_bubble(
-    msg: dict[str, Any],
+    msg: dict[str, Any] | None,
     lead: list[dict[str, Any]],
     *,
     budget: int,
     live_blocks: frozenset[tuple[int, int]] = frozenset(),
     latest: bool = False,
+    live: bool = False,
 ) -> list[str]:
     """Render one bubble over as many parts as its content needs.
+
+    ``msg`` is the turn whose bubble it is, or None for work that has no turn
+    after it yet and therefore renders as a bubble of its own.
 
     Splitting happens on the data, never inside rendered HTML.  A tool call is
     the smallest thing that can move to the next part without cutting a header
@@ -1742,7 +1755,7 @@ def _split_bubble(
     """
     # A turn's own text can be over the budget on its own: moving tool calls
     # to later parts would not help, so the text is divided first.
-    body = str(msg.get("content") or "")
+    body = "" if msg is None else str(msg.get("content") or "")
     if body and _encoded_len(
         _turn_bubble_html(msg, [], live_blocks=live_blocks, latest=latest)
     ) > budget:
@@ -1776,20 +1789,25 @@ def _split_bubble(
         html = ""
         while True:
             chunk = pending[:take]
-            if first:
+            if first and msg is not None:
                 html = _turn_bubble_html(
                     msg, chunk, live_blocks=live_blocks, latest=latest
                 )
             else:
                 shown = done_items + item_count(chunk)
-                title = "Agent work \u2014 continued"
-                if total_items:
-                    title += (
-                        f" ({done_items + 1}\u2013{shown}"
-                        f" of {total_items} tool calls)"
-                    )
+                title = None
+                if not first:
+                    title = "Agent work \u2014 continued"
+                    if total_items:
+                        title += (
+                            f" ({done_items + 1}\u2013{shown}"
+                            f" of {total_items} tool calls)"
+                        )
                 html = _render_raw_activity_bubble(
-                    chunk, title=title, live_blocks=live_blocks
+                    chunk,
+                    title=title,
+                    live_blocks=live_blocks,
+                    keep_last_open=live and take >= len(pending),
                 )
             if _encoded_len(html) <= budget:
                 break
@@ -1907,45 +1925,6 @@ def _divide_piece(
     return divided
 
 
-def messages_to_html(
-    messages: list[dict[str, Any]],
-    live_blocks: frozenset[tuple[int, int]] = frozenset(),
-    page_start: int = 0,
-    page_end: int | None = None,
-    show_thinking: bool = True,
-    show_tools: bool = True,
-    live: bool = False,
-    budget: int | None = None,
-) -> str:
-    """Render a slice of messages to inner HTML (no wrapper).
-
-    Non-turn messages (thinking, tool_stack) between turns are rendered into
-    the icon strip of the turn that follows them.  Pure function — no side
-    effects.  When *show_thinking* or *show_tools* is False, those message
-    kinds are omitted from the output.
-
-    ``live`` says the agent is still mid-turn, so any trailing work with no
-    turn yet to attach to keeps its newest thinking block and newest tool call
-    expanded.  ``budget`` is passed to ``message_units``.
-    """
-    units = message_units(
-        messages,
-        start=page_start,
-        end=page_end,
-        live_blocks=live_blocks,
-        show_thinking=show_thinking,
-        show_tools=show_tools,
-        live=live,
-        budget=budget,
-    )
-
-    # The transcript is a column-reverse flex container, so the newest row has
-    # to come first in the document in order to render last on screen.  Only
-    # the rows are reversed; what is inside each one keeps its own order.
-    return "\n".join(html for _key, html in reversed(units))
-
-
-
 def _build_html_document(
     inner_html: str,
     theme: dict[str, str] | None = None,
@@ -2032,8 +2011,10 @@ class ChatRenderer(QWidget):
         # One page is on screen at a time, and the budget decides where pages
         # end: a page is whatever fits, never a fixed number of messages.
         s = QSettings(self._SETTINGS_ORG, self._SETTINGS_KEY)
-        self._page_bytes: int = _settings_int(
-            s, "renderer/page_bytes", _DEFAULT_PAGE_BYTES
+        self._page_bytes: int = max(
+            64 * 1024,
+            min(_settings_int(s, "renderer/page_bytes", _DEFAULT_PAGE_BYTES),
+                _MAX_PAGE_BYTES),
         )
         self._show_thinking: bool = _settings_int(s, "display/show_thinking", 1) == 1
         self._show_tools: bool = _settings_int(s, "display/show_tools", 1) == 1
@@ -2104,6 +2085,9 @@ class ChatRenderer(QWidget):
             self._page_bytes = min(int(page_bytes), _MAX_PAGE_BYTES)
             s.setValue("renderer/page_bytes", self._page_bytes)
         s.sync()
+        # Bubbles are divided to the budget they were built under, so a new
+        # budget has to rebuild them or the change only affects new messages.
+        self._forget_units()
         self._render()
 
     def set_turn_live(self, live: bool) -> None:
@@ -2193,8 +2177,7 @@ class ChatRenderer(QWidget):
             msg["meta"] = meta
 
         old_page = self._current_page_index()
-        self._invalidate_tail()
-        self._messages.append(msg)
+        self._append_message(msg)
         new_page = self._current_page_index()
 
         # Finalize any in-progress streaming blocks.
@@ -2241,8 +2224,7 @@ class ChatRenderer(QWidget):
         msg: dict[str, Any] = {"kind": "activity", "content": text}
         if meta:
             msg["meta"] = meta
-        self._invalidate_tail()
-        self._messages.append(msg)
+        self._append_message(msg)
         self._render()
 
     def add_steer_message(self, text: str) -> None:
@@ -2256,10 +2238,7 @@ class ChatRenderer(QWidget):
         assistant is still mid-message.
         """
         old_page = self._current_page_index()
-        self._invalidate_tail()
-        self._messages.append(
-            {"kind": "turn", "role": "human", "content": text}
-        )
+        self._append_message({"kind": "turn", "role": "human", "content": text})
         new_page = self._current_page_index()
 
         if new_page != old_page:
@@ -2281,8 +2260,7 @@ class ChatRenderer(QWidget):
         Used for history replay and as the fallback when a message is
         reconciled.  Live thinking goes through :meth:`begin_block`.
         """
-        self._invalidate_tail()
-        self._messages.append({
+        self._append_message({
             "kind": "thinking",
             "text": text or "",
             "expanded": False,
@@ -2328,7 +2306,7 @@ class ChatRenderer(QWidget):
             # The card is inserted into the page in place: a render here would
             # rebuild the document once per tool call.
             self._invalidate_units(at)
-            self._upsert_tool_card_js(item, collapse=True)
+            self._place_tool_card(item, collapse=True)
             return
 
         elif event_type == "tool_update":
@@ -2382,7 +2360,7 @@ class ChatRenderer(QWidget):
             if event_type == "tool_result":
                 # The card exists (or the load lands before it does); replace
                 # it instead of rebuilding the page for a class and a body.
-                self._upsert_tool_card_js(item, collapse=False)
+                self._place_tool_card(item, collapse=False)
             elif event_type == "tool_update":
                 # A tool printing output never rebuilds the page.  The card is
                 # rewritten in place, and if it is not in the document yet - a
@@ -2428,8 +2406,7 @@ class ChatRenderer(QWidget):
             )
             return
 
-        self._invalidate_tail()
-        self._messages.append(msg)
+        self._append_message(msg)
         self._streaming_blocks[(msg_seq, index)] = msg
 
         if self._page_loaded:
@@ -2541,8 +2518,7 @@ class ChatRenderer(QWidget):
                 self._invalidate_units_at_msg(msg)
                 return
         if kind == "reply":
-            self._invalidate_tail()
-            self._messages.append({
+            self._append_message({
                 "kind": "turn", "role": "you", "content": content,
                 "msg_seq": msg_seq, "content_index": index,
             })
@@ -2607,6 +2583,19 @@ class ChatRenderer(QWidget):
         while self._units and self._units[-1][0] >= at:
             self._units.pop()
         self._units_valid_to = (self._units[-1][0] + 1) if self._units else 0
+
+    def _append_message(self, msg: dict[str, Any]) -> int:
+        """Append a message and rebuild any trailing work bubble it joins.
+
+        Work with no turn after it yet renders as a bubble of its own, so an
+        append either adds to that bubble (a tool call, a thinking block) or
+        replaces it (the turn it was waiting for).  Keeping the two together is
+        the point: forgetting the first half split a turn's work into a bubble
+        per tool call.
+        """
+        self._invalidate_tail()
+        self._messages.append(msg)
+        return len(self._messages) - 1
 
     def _invalidate_tail(self) -> None:
         """Forget a trailing agent-work bubble, if the cache ends with one.
@@ -2723,12 +2712,9 @@ class ChatRenderer(QWidget):
             "expanded": False,
             "items": [],
         }
-        # A tool call joins the trailing agent-work bubble, so that bubble has
-        # to be rebuilt with this stack in it - otherwise the work splits into
-        # a bubble per call, each titled with its own count.
-        self._invalidate_tail()
-        self._messages.append(stack)
-        return len(self._messages) - 1, stack
+        # A tool call joins the trailing agent-work bubble, which
+        # _append_message rebuilds with this stack in it.
+        return self._append_message(stack), stack
 
     def _ensure_tool_stack_item(
         self,
@@ -2857,6 +2843,18 @@ class ChatRenderer(QWidget):
             + json.dumps(card) + "," + json.dumps(_tool_card_body_html(item)) + ")"
         )
 
+    def _place_tool_card(self, item: dict[str, Any], *, collapse: bool) -> None:
+        """Write a card into the page, or rebuild the page if it has to move.
+
+        A tool call or a result can be the message that no longer fits the page
+        on screen.  The card belongs to the new page, so the page follows it
+        and is rebuilt; writing it in place would put it on the wrong page.
+        """
+        if self._live() and self._current_page_index() != self._page_index:
+            self._render()
+        else:
+            self._upsert_tool_card_js(item, collapse=collapse)
+
     def _upsert_tool_card_js(
         self,
         item: dict[str, Any],
@@ -2881,24 +2879,38 @@ class ChatRenderer(QWidget):
             + ("true" if collapse else "false") + ")"
         )
 
-    def _sync_running_tools(self) -> None:
-        """Put the current body of every running tool into the loaded page.
+    def _sync_tool_cards(self) -> None:
+        """Put the current tool cards of the *shown page* into the loaded page.
 
-        A document built while a tool was printing is older than the stream by
-        however long the load took; rewriting the cards costs nothing next to
-        loading the page again.
+        A document built while a tool was printing (or before its result
+        arrived) is older than the model, and tool events no longer rebuild the
+        page, so the cards are written into it.  Only the live tail: an older
+        page must not receive cards that belong to the end of the transcript,
+        and only the live page is known to hold the newest cards.
         """
+        if not self._live():
+            return
+
+        pages = self._layout()
+        index = max(0, min(self._page_index, len(pages) - 1))
+        first = 0
+        if index > 0 and pages[index - 1]:
+            # A page starts after the last message the previous one covered.
+            first = self._units[pages[index - 1][-1]][0] + 1
+
         stacks = [
-            m for m in self._messages
+            (at, m) for at, m in enumerate(self._messages)
             if isinstance(m, dict) and str(m.get("kind") or "") == "tool_stack"
         ][-5:]
-        newest = stacks[-1] if stacks else None
-        for msg in stacks:
+        newest = stacks[-1][0] if stacks else -1
+        for at, msg in stacks:
+            if at < first:
+                continue
             items = [x for x in (msg.get("items") or []) if isinstance(x, dict)]
             for position, item in enumerate(items):
                 # Only the newest card of a live turn stays open, as a render
                 # would have it.
-                open_now = self._live() and msg is newest and position == len(items) - 1
+                open_now = at == newest and position == len(items) - 1
                 self._upsert_tool_card_js(
                     item, collapse=False, collapsed=not open_now
                 )
@@ -2961,7 +2973,7 @@ class ChatRenderer(QWidget):
                 self._append_block_delta_js(key[0], key[1], missed)
             self._built_block_chars[key] = len(text)
 
-        self._sync_running_tools()
+        self._sync_tool_cards()
         self._view.page().runJavaScript("enhanceCodeBlocks()")
 
 
