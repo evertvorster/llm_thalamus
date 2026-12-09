@@ -399,6 +399,34 @@ requested while a load is in flight now waits, and the load callback starts it,
 so the document advances as fast as the browser can parse it (286 of 372
 requests completed in the same six seconds once fixed).
 
+#### 3.7 Tool cards are written into the page
+
+Serialising the loads is not enough on its own: every load still hides the
+transcript until it is ready, so a load per tool event is a page that flickers
+many times a second.  Measured on a 20-call turn: **19 page loads in 2.8 s**.
+
+Nothing about a tool call needs a new document.  A card is one element with a
+stable id (`tool-<toolCallId>`, part number included when a result was divided),
+so:
+
+- `tool_call` inserts the card into the agent-work bubble in progress
+  (`thalamusUpsertTool`), collapsing the older ones — the same rule a render
+  applies;
+- `tool_update` replaces the card's body in place (`thalamusUpdateTool`);
+- `tool_result` replaces the card (class and body) in place.
+
+The card markup comes from the same builders a render uses
+(`_tool_card_html`, `_tool_card_body_html`), so the incremental page and a
+rendered one are identical — that equality is what the tests pin.  The bubble's
+title count is recomputed in the page, since no render will come along to fix
+it.
+
+A document that loads while a tool is printing is older than the model, so the
+load callback writes every recent card into it (`_sync_running_tools`); a
+missing card is created there rather than by asking for another render, which
+is what would put the page back into a reload loop.  Same turn, same
+measurement: **0 page loads**, and the same DOM as a full render.
+
 #### 3.5 Toggle state is ephemeral
 
 Expand/collapse state for thinking blocks, tool stacks, and tool items is

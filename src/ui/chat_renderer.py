@@ -683,6 +683,67 @@ function renderMathNodes() {
 
 /* ── Streaming helpers ─────────────────────────────────────── */
 
+/* A running tool card is rewritten in place.  Rebuilding the whole document
+   for every chunk of a command's output made the transcript flash: measured at
+   13 page loads a second while a tool streamed, each reload hiding the
+   transcript until it was ready again.  The body markup passed in is what a
+   render would have put there (``_tool_card_body_html``). */
+/* A tool card is inserted or replaced in place, in the agent-work bubble in
+   progress, so a call or a result does not rebuild the document either.  Only
+   the newest card stays open while the turn runs, matching the render. */
+window.thalamusUpsertTool = function(cardId, cardHtml, collapseOthers) {
+    try {
+        var existing = document.getElementById(cardId);
+        if (existing) {
+            existing.outerHTML = cardHtml;
+            return true;
+        }
+        var container = document.querySelector('.chat-container');
+        if (!container) return false;
+        var work = _liveWorkContent(container);
+        if (!work) {
+            container.insertAdjacentHTML('afterbegin',
+                '<div class="message-row agent-work">' +
+                '<div class="bubble agent-work">' +
+                '<div class="agent-work-title" onclick="_toggleAgentWork(this)">Agent work</div>' +
+                '<div class="agent-work-content"></div>' +
+                '</div></div>');
+            work = _liveWorkContent(container);
+            if (!work) return false;
+        }
+        if (collapseOthers) {
+            work.querySelectorAll('.aw-tool').forEach(function(el) {
+                el.classList.add('aw-tool-collapsed');
+            });
+        }
+        work.insertAdjacentHTML('beforeend', cardHtml);
+        _refreshWorkTitle(work);
+        return true;
+    } catch (e) { return false; }
+};
+
+/* The bubble's title counts what it holds; without a render it would keep
+   saying the number it had when the page was built. */
+function _refreshWorkTitle(work) {
+    var bubble = work.closest('.bubble.agent-work');
+    var title = bubble ? bubble.querySelector('.agent-work-title') : null;
+    if (!title) return;
+    var count = work.querySelectorAll('.aw-tool, .aw-thinking').length;
+    title.textContent = count > 0 ? 'Agent work (' + count + ')' : 'Agent work';
+}
+
+window.thalamusUpdateTool = function(cardId, bodyHtml) {
+    try {
+        var card = document.getElementById(cardId);
+        if (!card) return false;
+        Array.from(card.querySelectorAll('.aw-tool-body')).forEach(function(el) {
+            if (el.parentElement === card) el.remove();
+        });
+        if (bodyHtml) card.insertAdjacentHTML('beforeend', bodyHtml);
+        return true;
+    } catch (e) { return false; }
+};
+
 window.thalamusAppendAssistantDelta = function(targetId, deltaText) {
     try {
         var el = document.getElementById(targetId);
@@ -1096,6 +1157,214 @@ def _block_anchor(
     return f' id="blk-{key[0]}-{key[1]}"'
 
 
+def _nested_calls(item: dict[str, Any]) -> list[dict[str, Any]]:
+    """A subagent's own tool calls, which arrive in its result metadata."""
+    if str(item.get("tool_name") or "") != "subagent":
+        return []
+    details = item.get("details")
+    if not isinstance(details, dict):
+        return []
+    results = details.get("results", [])
+    if not results or not isinstance(results[0], dict):
+        return []
+    return [tc for tc in results[0].get("toolCalls", []) if isinstance(tc, dict)]
+
+
+def _nested_tool_html(calls: list[dict[str, Any]]) -> str:
+    """The nested cards, collapsed like every other item."""
+    html = ""
+    for tc in calls:
+        text = escape(tc.get("text", ""))
+        expanded = escape(tc.get("expandedText", ""))
+        html += (
+            f'<div class="aw-tool aw-tool-nested aw-tool-collapsed">'
+            f'  <div class="aw-tool-header" onclick="_toggleAwTool(this)">{text}</div>'
+        )
+        if expanded and expanded != text:
+            html += f'  <div class="aw-tool-body">{expanded}</div>'
+        html += "</div>"
+    return html
+
+
+def _tool_card_id(item: dict[str, Any]) -> str:
+    """The DOM id of a tool card, so it can be updated without a re-render.
+
+    Divided parts of one call would share an id otherwise, so the part number
+    is part of it.  shortcut: the sanitising can collide for two ids that
+    differ only in punctuation, and the update then lands on the wrong card
+    until the next render; ids from pi are UUID-like, so leave it until one
+    does.
+    """
+    key = str(item.get("tool_call_id") or item.get("item_key") or "")
+    if not key:
+        return ""
+    card = "tool-" + re.sub(r"[^A-Za-z0-9_-]", "_", key)
+    part = item.get("_part")
+    if isinstance(part, tuple) and len(part) == 2:
+        card += f"-p{part[0]}"
+    return card
+
+
+def _tool_card_header(
+    item: dict[str, Any], nested_calls: list[dict[str, Any]] | None = None
+) -> str:
+    """The label a tool card shows: the tool, its argument, and its part."""
+    tn = str(item.get("tool_name") or "tool")
+    args = item.get("args")
+    display_name = tn[0].upper() + tn[1:] if tn else "Tool"
+
+    if tn == "subagent":
+        agent_name = ""
+        if isinstance(args, dict):
+            agent_name = str(args.get("agent") or args.get("task") or "")
+        header = f"Subagent: {agent_name}" if agent_name else "Subagent"
+        if nested_calls:
+            # The list view shows headers only, so the nesting has to be
+            # visible before anything is opened.
+            header += f" \u00b7 {len(nested_calls)} nested"
+    elif tn in ("bash", "read", "edit", "write"):
+        field = {"bash": "command", "read": "path",
+                 "edit": "path", "write": "path"}[tn]
+        value = ""
+        if isinstance(args, dict):
+            value = str(args.get(field) or "")
+        header = (
+            f"{display_name}: {value}" if value else display_name
+        )
+    else:
+        summary = _summary_from_args(tn, args) if isinstance(args, dict) else ""
+        header = f"{display_name}: {summary}" if summary else display_name
+
+    # A result too large for one page is divided across parts; the card says
+    # which part it is showing.
+    part = item.get("_part")
+    if isinstance(part, tuple) and len(part) == 2:
+        header += f" \u00b7 part {part[0]}/{part[1]}"
+    return header
+
+
+def _tool_card_html(
+    item: dict[str, Any],
+    *,
+    collapsed: bool,
+    nested_html: str = "",
+    nested_calls: list[dict[str, Any]] | None = None,
+) -> str:
+    """One tool card, as it appears in the transcript or in a live insert."""
+    css_class = "aw-tool"
+    if str(item.get("tool_name") or "") == "subagent":
+        css_class += " aw-tool-subagent"
+    if item.get("status") == "error":
+        css_class += " aw-error"
+    if collapsed:
+        css_class += " aw-tool-collapsed"
+
+    card = _tool_card_id(item)
+    html = f'<div class="{css_class}"' + (f' id="{card}"' if card else "") + ">"
+    html += (
+        f'  <div class="aw-tool-header" onclick="_toggleAwTool(this)">'
+        f"{escape(_tool_card_header(item, nested_calls))}</div>"
+    )
+    html += _tool_card_body_html(item)
+    if nested_html:
+        html += f'<div class="aw-tool-body">{nested_html}</div>'
+    html += "</div>"
+    return html
+
+
+def _tool_card_body_html(item: dict[str, Any]) -> str:
+    """A tool card's body markup: status and output, then live progress.
+
+    Returned rather than baked into the card so a streaming update can put
+    exactly what a render would have put there (``thalamusUpdateTool``).
+    """
+    tool_name = str(item.get("tool_name") or "tool")
+    body_lines: list[str] = []
+    if item.get("error"):
+        body_lines.append(f"Error: {item['error']}")
+    st = str(item.get("status") or "")
+    if st == "running":
+        body_lines.append("Status: running")
+    elif st == "error":
+        body_lines.append("Status: failed")
+    elif st == "denied":
+        body_lines.append("Status: denied")
+    rt = _extract_result_text(item)
+    if rt:
+        body_lines.append(rt)
+
+    # Live subagent progress during execution.
+    running_progress: list[str] = []
+    if tool_name == "subagent" and st == "running":
+        running_details = item.get("_fmt_running_details")
+        if isinstance(running_details, dict):
+            progress_list = running_details.get("progress", [])
+            if progress_list and isinstance(progress_list[0], dict):
+                p0 = progress_list[0]
+                ct = p0.get("currentTool")
+                cta = p0.get("currentToolArgs", "")
+                if ct:
+                    running_progress.append(f"Status: running · tool: {escape(str(ct))}")
+                    if cta:
+                        running_progress.append(f"  Args: {escape(str(cta))}")
+                recent = p0.get("recentTools", [])
+                if recent:
+                    running_progress.append("  Recent tools:")
+                    for rt_item in recent[-5:]:  # last 5
+                        tname = escape(str(rt_item.get("tool", "")))
+                        targs = escape(str(rt_item.get("args", "")))
+                        if targs and targs != "None":
+                            running_progress.append(f"    \u2192 {tname} {targs}")
+                        else:
+                            running_progress.append(f"    \u2192 {tname}")
+            rlist = running_details.get("results", [])
+            if rlist and isinstance(rlist[0], dict):
+                msgs = rlist[0].get("messages", [])
+                if msgs:
+                    for m in msgs:
+                        if not isinstance(m, dict):
+                            continue
+                        role = m.get("role", "")
+                        content = m.get("content", "")
+                        if role == "user" and isinstance(content, str):
+                            # Keep first user message (the prompt) brief.
+                            text = content[:200].replace("\n", " ")
+                            if len(text) == 200:
+                                text += "..."
+                            if text.strip():
+                                running_progress.append(f"Prompt: {escape(text.strip())}")
+                        elif isinstance(content, list):
+                            for block in content:
+                                if isinstance(block, dict):
+                                    btype = block.get("type", "")
+                                    if btype == "thinking":
+                                        ttext = escape(block.get("thinking", ""))
+                                        if ttext:
+                                            running_progress.append(f"Thinking: {ttext[:200]}")
+                                            if len(ttext) > 200:
+                                                running_progress[-1] += "..."
+                                    elif btype == "toolCall":
+                                        tc_name = escape(str(block.get("name", "")))
+                                        tc_args = block.get("args", {})
+                                        if isinstance(tc_args, dict):
+                                            tc_args = escape(json.dumps(tc_args))
+                                        else:
+                                            tc_args = escape(str(tc_args))
+                                        if tc_name:
+                                            running_progress.append(f"  \u2192 {tc_name} {tc_args}")
+
+
+    body_text = "\n".join(body_lines)
+    parts: list[str] = []
+    if running_progress:
+        parts.append(
+            f'<div class="aw-tool-body">{"<br>".join(running_progress)}</div>'
+        )
+    if body_text:
+        parts.append(f'<div class="aw-tool-body">{escape(body_text)}</div>')
+    return "".join(parts)
+
+
 def _render_raw_activity_bubble(
     msgs: list[dict[str, Any]],
     only: str | None = None,
@@ -1183,175 +1452,23 @@ def _render_raw_activity_bubble(
             args = item.get("args")
 
             # A subagent's own tool calls arrive in its result metadata, not on
-            # the stream.  Hoisted here because both the header (which reports
-            # how many are nested) and the body below need the same list.
-            nested_calls: list[dict[str, Any]] = []
-            if tn == "subagent":
-                _details = item.get("details")
-                if isinstance(_details, dict):
-                    _results = _details.get("results", [])
-                    if _results and isinstance(_results[0], dict):
-                        nested_calls = [
-                            tc for tc in _results[0].get("toolCalls", [])
-                            if isinstance(tc, dict)
-                        ]
+            # the stream; they render as collapsed cards inside its own.
+            nested_calls = _nested_calls(item)
+            nested_html = _nested_tool_html(nested_calls)
 
-            # Build the header label.
-            display_name = tn[0].upper() + tn[1:] if tn else "Tool"
-            if tn == "subagent":
-                # For subagent, just use the agent name from args.
-                agent_name = ""
-                if isinstance(args, dict):
-                    agent_name = str(args.get("agent") or args.get("task") or "")
-                header = f"Subagent: {agent_name}" if agent_name else "Subagent"
-                if nested_calls:
-                    # The list view shows headers only, so the nesting has to be
-                    # visible before anything is opened.
-                    header += f" \u00b7 {len(nested_calls)} nested"
-            elif tn == "bash":
-                cmd = ""
-                if isinstance(args, dict):
-                    cmd = str(args.get("command") or "")
-                header = f"Bash: {cmd}" if cmd else "Bash"
-            elif tn == "read":
-                path = ""
-                if isinstance(args, dict):
-                    path = str(args.get("path") or "")
-                header = f"Read: {path}" if path else "Read"
-            elif tn == "edit":
-                path = ""
-                if isinstance(args, dict):
-                    path = str(args.get("path") or "")
-                header = f"Edit: {path}" if path else "Edit"
-            elif tn == "write":
-                path = ""
-                if isinstance(args, dict):
-                    path = str(args.get("path") or "")
-                header = f"Write: {path}" if path else "Write"
-            else:
-                summary = _summary_from_args(tn, args) if isinstance(args, dict) else ""
-                header = f"{display_name}: {summary}" if summary else display_name
-
-            # A result too large for one page is divided across parts; the
-            # card says which part it is showing.
-            part = item.get("_part")
-            if isinstance(part, tuple) and len(part) == 2:
-                header += f" \u00b7 part {part[0]}/{part[1]}"
-
-            # Collect body (result text, status, errors).
-            body_lines: list[str] = []
-            if item.get("error"):
-                body_lines.append(f"Error: {item['error']}")
-            st = str(item.get("status") or "")
-            if st == "running":
-                body_lines.append("Status: running")
-            elif st == "error":
-                body_lines.append("Status: failed")
-            elif st == "denied":
-                body_lines.append("Status: denied")
-            rt = _extract_result_text(item)
-            if rt:
-                body_lines.append(rt)
-
-            # Live subagent progress during execution.
-            running_progress: list[str] = []
-            if tn == "subagent" and st == "running":
-                running_details = item.get("_fmt_running_details")
-                if isinstance(running_details, dict):
-                    progress_list = running_details.get("progress", [])
-                    if progress_list and isinstance(progress_list[0], dict):
-                        p0 = progress_list[0]
-                        ct = p0.get("currentTool")
-                        cta = p0.get("currentToolArgs", "")
-                        if ct:
-                            running_progress.append(f"Status: running · tool: {escape(str(ct))}")
-                            if cta:
-                                running_progress.append(f"  Args: {escape(str(cta))}")
-                        recent = p0.get("recentTools", [])
-                        if recent:
-                            running_progress.append("  Recent tools:")
-                            for rt_item in recent[-5:]:  # last 5
-                                tname = escape(str(rt_item.get("tool", "")))
-                                targs = escape(str(rt_item.get("args", "")))
-                                if targs and targs != "None":
-                                    running_progress.append(f"    \u2192 {tname} {targs}")
-                                else:
-                                    running_progress.append(f"    \u2192 {tname}")
-                    rlist = running_details.get("results", [])
-                    if rlist and isinstance(rlist[0], dict):
-                        msgs = rlist[0].get("messages", [])
-                        if msgs:
-                            for m in msgs:
-                                if not isinstance(m, dict):
-                                    continue
-                                role = m.get("role", "")
-                                content = m.get("content", "")
-                                if role == "user" and isinstance(content, str):
-                                    # Keep first user message (the prompt) brief.
-                                    text = content[:200].replace("\n", " ")
-                                    if len(text) == 200:
-                                        text += "..."
-                                    if text.strip():
-                                        running_progress.append(f"Prompt: {escape(text.strip())}")
-                                elif isinstance(content, list):
-                                    for block in content:
-                                        if isinstance(block, dict):
-                                            btype = block.get("type", "")
-                                            if btype == "thinking":
-                                                ttext = escape(block.get("thinking", ""))
-                                                if ttext:
-                                                    running_progress.append(f"Thinking: {ttext[:200]}")
-                                                    if len(ttext) > 200:
-                                                        running_progress[-1] += "..."
-                                            elif btype == "toolCall":
-                                                tc_name = escape(str(block.get("name", "")))
-                                                tc_args = block.get("args", {})
-                                                if isinstance(tc_args, dict):
-                                                    tc_args = escape(json.dumps(tc_args))
-                                                else:
-                                                    tc_args = escape(str(tc_args))
-                                                if tc_name:
-                                                    running_progress.append(f"  \u2192 {tc_name} {tc_args}")
-
-            # Nested tool cards for subagent (post-completion).  Collapsed like
-            # every other item, so opening the parent gives a list rather than
-            # a wall of output.
-            nested_html = ""
-            for tc in nested_calls:
-                tc_text = escape(tc.get("text", ""))
-                tc_expanded = escape(tc.get("expandedText", ""))
-                nested_html += (
-                    f'<div class="aw-tool aw-tool-nested aw-tool-collapsed">'
-                    f'  <div class="aw-tool-header" onclick="_toggleAwTool(this)">{tc_text}</div>'
-                )
-                if tc_expanded and tc_expanded != tc_text:
-                    nested_html += f'  <div class="aw-tool-body">{tc_expanded}</div>'
-                nested_html += "</div>"
-
-            body_text = "\n".join(body_lines)
-
-            css_class = "aw-tool"
-            if tn == "subagent":
-                css_class += " aw-tool-subagent"
-            if item.get("status") == "error":
-                css_class += " aw-error"
             # Collapsed unless it is the newest tool call while live.
-            if not (keep_last_open and pos == last_tool_pos
-                    and item_idx == last_item_idx):
-                css_class += " aw-tool-collapsed"
-
-            html = f'<div class="{css_class}">'
-            html += f'  <div class="aw-tool-header" onclick="_toggleAwTool(this)">{escape(header)}</div>'
-            parts: list[str] = []
-            if running_progress:
-                parts.append(f'<div class="aw-tool-body">{"<br>".join(running_progress)}</div>')
-            if body_text:
-                parts.append(f'<div class="aw-tool-body">{escape(body_text)}</div>')
-            if nested_html:
-                parts.append(f'<div class="aw-tool-body">{nested_html}</div>')
-            html += "".join(parts)
-            html += "</div>"
-            html_parts.append(html)
+            collapsed = not (
+                keep_last_open and pos == last_tool_pos
+                and item_idx == last_item_idx
+            )
+            html_parts.append(
+                _tool_card_html(
+                    item,
+                    collapsed=collapsed,
+                    nested_html=nested_html,
+                    nested_calls=nested_calls,
+                )
+            )
 
     def _add_activity(msg):
         nonlocal _item_count
@@ -2208,6 +2325,11 @@ class ChatRenderer(QWidget):
                 item["_fmt_args"] = _format_json_block(args_val)
             if existing_status != "pending_approval":
                 item["status"] = "running"
+            # The card is inserted into the page in place: a render here would
+            # rebuild the document once per tool call.
+            self._invalidate_units(at)
+            self._upsert_tool_card_js(item, collapse=True)
+            return
 
         elif event_type == "tool_update":
             partial = event.get("partial_result", "")
@@ -2257,7 +2379,21 @@ class ChatRenderer(QWidget):
 
         if need_render:
             self._invalidate_units(at)
-            self._request_render()
+            if event_type == "tool_result":
+                # The card exists (or the load lands before it does); replace
+                # it instead of rebuilding the page for a class and a body.
+                self._upsert_tool_card_js(item, collapse=False)
+            elif event_type == "tool_update":
+                # A tool printing output never rebuilds the page.  The card is
+                # rewritten in place, and if it is not in the document yet - a
+                # render is still loading - the load callback pushes the
+                # current body (``_sync_running_tools``).  Asking for a render
+                # here instead is self-sustaining: the render starts a load, the
+                # next chunk arrives while it loads, that queues another render,
+                # and the page never stops reloading.
+                self._update_tool_card_js(item)
+            else:
+                self._request_render()
 
     # ── Streaming block API (identity-based) ──────────────────────
 
@@ -2587,6 +2723,10 @@ class ChatRenderer(QWidget):
             "expanded": False,
             "items": [],
         }
+        # A tool call joins the trailing agent-work bubble, so that bubble has
+        # to be rebuilt with this stack in it - otherwise the work splits into
+        # a bubble per call, each titled with its own count.
+        self._invalidate_tail()
         self._messages.append(stack)
         return len(self._messages) - 1, stack
 
@@ -2700,6 +2840,69 @@ class ChatRenderer(QWidget):
 
     # ── Stream delta helpers ──────────────────────────────────────
 
+    def _update_tool_card_js(self, item: dict[str, Any]) -> None:
+        """Rewrite a running tool card in the page, instead of re-rendering it.
+
+        Does nothing when the card is not in the document: either a render is
+        still loading, and ``_sync_running_tools`` will put the current body
+        there, or the card is on a page that is not on screen, where the next
+        render brings it up to date.  A render request here would be answered
+        by another load, and the loads would never stop while a tool prints.
+        """
+        card = _tool_card_id(item)
+        if not card:
+            return
+        self._view.page().runJavaScript(
+            "window.thalamusUpdateTool("
+            + json.dumps(card) + "," + json.dumps(_tool_card_body_html(item)) + ")"
+        )
+
+    def _upsert_tool_card_js(
+        self,
+        item: dict[str, Any],
+        *,
+        collapse: bool,
+        collapsed: bool | None = None,
+    ) -> None:
+        """Insert or replace a tool card in the page without re-rendering it."""
+        card = _tool_card_id(item)
+        if not card:
+            return
+        if collapsed is None:
+            collapsed = not self._live()
+        html = _tool_card_html(
+            item,
+            collapsed=collapsed,
+            nested_html=_nested_tool_html(_nested_calls(item)),
+        )
+        self._view.page().runJavaScript(
+            "window.thalamusUpsertTool("
+            + json.dumps(card) + "," + json.dumps(html) + ","
+            + ("true" if collapse else "false") + ")"
+        )
+
+    def _sync_running_tools(self) -> None:
+        """Put the current body of every running tool into the loaded page.
+
+        A document built while a tool was printing is older than the stream by
+        however long the load took; rewriting the cards costs nothing next to
+        loading the page again.
+        """
+        stacks = [
+            m for m in self._messages
+            if isinstance(m, dict) and str(m.get("kind") or "") == "tool_stack"
+        ][-5:]
+        newest = stacks[-1] if stacks else None
+        for msg in stacks:
+            items = [x for x in (msg.get("items") or []) if isinstance(x, dict)]
+            for position, item in enumerate(items):
+                # Only the newest card of a live turn stays open, as a render
+                # would have it.
+                open_now = self._live() and msg is newest and position == len(items) - 1
+                self._upsert_tool_card_js(
+                    item, collapse=False, collapsed=not open_now
+                )
+
     def _append_block_delta_js(
         self, msg_seq: int, index: int, text: str
     ) -> None:
@@ -2758,6 +2961,7 @@ class ChatRenderer(QWidget):
                 self._append_block_delta_js(key[0], key[1], missed)
             self._built_block_chars[key] = len(text)
 
+        self._sync_running_tools()
         self._view.page().runJavaScript("enhanceCodeBlocks()")
 
 

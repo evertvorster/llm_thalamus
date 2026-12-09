@@ -299,6 +299,71 @@ class TestWindowStaysInsideTheTranscript:
 
 
 # ═══════════════════════════════════════════════════════════════════
+#  Tool cards are written into the page, not rendered with it
+# ═══════════════════════════════════════════════════════════════════
+
+
+class TestToolCardsAreWrittenNotRendered:
+    """A tool call, its output and its result all used to rebuild the whole
+    document.  Measured on a 20-call turn: 19 page loads in 2.8 s, each one
+    hiding the transcript until it was ready - the flashing.  They now write
+    the card into the page."""
+
+    def _call(self, chat, cid, result=None):
+        chat.upsert_tool_event(cid, {
+            "event_type": "tool_call", "tool_call_id": cid,
+            "tool_name": "bash", "args": {"command": f"step {cid}"},
+        })
+        for i in range(3):
+            chat.upsert_tool_event(cid, {
+                "event_type": "tool_update", "tool_call_id": cid,
+                "partial_result": f"out {cid}.{i}\n",
+            })
+        if result:
+            chat.upsert_tool_event(cid, {
+                "event_type": "tool_result", "tool_call_id": cid,
+                "tool_name": "bash", "result": result, "ok": True,
+            })
+
+    def test_a_tool_lifecycle_does_not_reload_the_page(self, chat):
+        chat.add_turn("you", "starting")
+        settle(chat)
+        before = len(chat._view.documents)
+
+        self._call(chat, "c1", result="done 1")
+        self._call(chat, "c2")
+        settle(chat)
+
+        assert len(chat._view.documents) == before, "no render for a tool call"
+        js = "\n".join(chat._view.page().js)
+        assert "thalamusUpsertTool" in js
+        assert "thalamusUpdateTool" in js
+
+    def test_tools_join_the_trailing_agent_work_bubble(self, chat):
+        """One bubble for the turn's work, not one per tool call."""
+        import re
+
+        chat.begin_batch()
+        chat.add_turn("human", "go")
+        chat.add_thinking("thinking it over")
+        for i in range(3):
+            cid = f"c{i}"
+            chat.upsert_tool_event(cid, {
+                "event_type": "tool_call", "tool_call_id": cid,
+                "tool_name": "bash", "args": {"command": "ls"},
+            })
+            chat.upsert_tool_event(cid, {
+                "event_type": "tool_result", "tool_call_id": cid,
+                "tool_name": "bash", "result": "ok", "ok": True,
+            })
+        chat.end_batch()
+
+        html = "\n".join(u[1] for u in chat._units)
+        titles = re.findall(r"agent-work-title[^>]*>([^<]*)", html)
+        assert titles == ["Agent work (4)"]
+
+
+# ═══════════════════════════════════════════════════════════════════
 #  One load at a time
 # ═══════════════════════════════════════════════════════════════════
 
