@@ -146,25 +146,78 @@ class TestRenderFileReferences:
         assert "[file: test.png]" in result
         assert "![test]" not in result
 
+    def test_protected_inside_a_longer_backtick_run(self):
+        """A run of backticks is a span of its own length, not a fence."""
+        result = _render_file_references("```[file: test.png]```")
+        assert "[file: test.png]" in result
+        assert "![test" not in result
+
+    def test_placeholders_never_reach_the_output(self):
+        """The protector used placeholders, and a span with more backticks than
+        it expected could nest one inside another and leak both."""
+        html = format_content_to_html(
+            "Span: ``a ` b`` and 4-span: ````c ``` d````.\n\n"
+            "```\nx ` y `` z\n```\n"
+        )
+        assert "FILEREF" not in html
+        assert "\x00" not in html
+        assert "<code>c ``` d</code>" in html
+        assert "x ` y `` z</code>" in html
+
 
 # ═══════════════════════════════════════════════════════════════════
 #  _split_out_code_fences
 # ═══════════════════════════════════════════════════════════════════
 
+class TestBackticksInsideCode:
+    """Showing a backtick literally: the delimiter is a longer run than
+    anything inside it, which CommonMark supports and the fence splitter used
+    to break."""
+
+    def test_a_single_backtick_in_a_code_span(self):
+        assert format_content_to_html("``a ` b``") == "<p><code>a ` b</code></p>\n"
+
+    def test_three_backticks_in_a_four_backtick_span(self):
+        assert format_content_to_html("````a ``` b````") == (
+            "<p><code>a ``` b</code></p>\n"
+        )
+
+    def test_backticks_inside_a_fenced_block(self):
+        html = format_content_to_html("```\nx ` y `` z\n```")
+        assert "<pre class=\"code-block\"><code class=\"\">x ` y `` z</code></pre>" == html
+
+    def test_a_fence_inside_a_longer_fence(self):
+        html = format_content_to_html("````\n```\ncode\n```\n````")
+        assert html == (
+            '<pre class="code-block"><code class="">```\ncode\n```</code></pre>'
+        )
+
+
 class TestSplitOutCodeFences:
     def test_no_fences(self):
-        parts = _split_out_code_fences("hello")
-        assert parts == ["hello"]
+        assert _split_out_code_fences("hello") == [(None, "hello")]
 
     def test_single_fence(self):
         parts = _split_out_code_fences("before\n```\ncode\n```\nafter")
-        assert len(parts) == 3
+        assert parts == [(None, "before\n"), ("", "code\n"), (None, "after")]
 
-    def text_adjacent_fences(self):
+    def test_adjacent_fences(self):
         parts = _split_out_code_fences("```\na\n```\n```\nb\n```")
-        assert len(parts) == 2
-        assert "a" in parts[0]
-        assert "b" in parts[1]
+        assert parts == [("", "a\n"), ("", "b\n")]
+
+    def test_the_language_is_carried(self):
+        assert _split_out_code_fences("```python\nx = 1\n```") == [("python", "x = 1\n")]
+
+    def test_a_longer_fence_holds_shorter_runs(self):
+        """Four backticks around a line of three: the three are content."""
+        text = "````\n```\ncode\n```\n````" + "\n"
+        assert _split_out_code_fences(text) == [("", "```\ncode\n```\n")]
+
+    def test_tilde_fences_are_fences(self):
+        assert _split_out_code_fences("~~~\nx\n~~~") == [("", "x\n")]
+
+    def test_an_unclosed_fence_is_prose(self):
+        assert _split_out_code_fences("```\nstill going") == [(None, "```\nstill going")]
 
 
 # ═══════════════════════════════════════════════════════════════════

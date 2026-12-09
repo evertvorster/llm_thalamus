@@ -160,6 +160,13 @@ for a turn with no reply — see §2 for where they appear.
 - Content is rendered through a **markdown pipeline**: fenced code blocks get
   syntax-highlighting placeholders; the rest goes through standard CommonMark
   with table support.
+- **Code is found by backtick runs, not by "three backticks anywhere."**  A
+  fence is three or more backticks or tildes starting a line, closed by a run
+  of the same character at least as long; an inline span opens with a run and
+  closes with a run of exactly that length.  That is what makes a backtick
+  showable: ```` ``a ` b`` ```` and ```` ````` ``` ``` ````.  It also matters
+  beyond looks — `[file: ...]` references are expanded only outside code, and
+  the scan that decides so is the same one that finds the fences.
 - An optional **meta label** (timestamp) appears above the bubble content in
   small gray text.
 - The **last assistant bubble** in the rendered view receives a visual highlight

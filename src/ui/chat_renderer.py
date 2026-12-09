@@ -63,19 +63,68 @@ _md = (
 # ═══════════════════════════════════════════════════════════════════
 
 
-def _split_out_code_fences(markdown: str) -> list[str]:
-    """Split markdown into segments, preserving fenced code blocks."""
-    parts: list[str] = []
-    fence = re.compile(r"```(.*?)```", re.DOTALL)
-    last = 0
-    for m in fence.finditer(markdown):
-        if m.start() > last:
-            parts.append(markdown[last : m.start()])
-        parts.append(markdown[m.start() : m.end()])
-        last = m.end()
-    if last < len(markdown):
-        parts.append(markdown[last:])
-    return parts
+_FENCE_OPEN = re.compile(r"^ {0,3}(`{3,}|~{3,})[ \t]*(\w*)")
+
+
+def _fence_open(line: str) -> tuple[str, int, str] | None:
+    """``(character, length, info string)`` if this line opens a code fence."""
+    m = _FENCE_OPEN.match(line)
+    if not m:
+        return None
+    marker = m.group(1)
+    return marker[0], len(marker), m.group(2).lower()
+
+
+def _fence_closed(line: str, char: str, length: int) -> bool:
+    """Whether this line closes a fence opened with *char*, *length*.
+
+    A fence is closed by a run of the same character **at least** as long as
+    the opening one, which is why a four-backtick fence may contain a line of
+    three: they are content, not a delimiter.
+    """
+    return bool(
+        re.fullmatch(
+            r" {0,3}" + re.escape(char) + "{" + str(length) + r",}[ \t]*",
+            line.rstrip("\n"),
+        )
+    )
+
+
+def _split_out_code_fences(markdown: str) -> list[tuple[str | None, str]]:
+    """Split markdown into ``(language, code)`` for fenced blocks and
+    ``(None, text)`` for prose.
+
+    Taking the fences out by hand is what gives them the code block wrapper
+    with its copy button and highlighting; markdown-it alone would render them
+    as a bare ``<pre><code>``.
+    """
+    pieces: list[tuple[str | None, str]] = []
+    prose: list[str] = []
+    lines = markdown.splitlines(keepends=True)
+    i = 0
+    while i < len(lines):
+        opened = _fence_open(lines[i])
+        if opened is None:
+            prose.append(lines[i])
+            i += 1
+            continue
+        char, length, lang = opened
+        close = i + 1
+        while close < len(lines) and not _fence_closed(lines[close], char, length):
+            close += 1
+        if close >= len(lines):
+            # An unclosed fence is not a fence; markdown-it decides what it is.
+            prose.append(lines[i])
+            i += 1
+            continue
+        if prose:
+            pieces.append((None, "".join(prose)))
+            prose = []
+        pieces.append((lang, "".join(lines[i + 1 : close])))
+        i = close + 1
+    if prose:
+        pieces.append((None, "".join(prose)))
+    return pieces
 
 
 # Markdown has no audio syntax, so an audio reference is carried through the
@@ -84,32 +133,108 @@ def _split_out_code_fences(markdown: str) -> list[str]:
 _AUDIO_TOKEN = "\x02THALAMUS-AUDIO-{}\x02"
 
 
-def _render_file_references(content: str, audio: list[str] | None = None) -> str:
-    """Replace ``[file: /path/to/file.ext]`` with native markdown.
+def _matching_backtick_run(text: str, start: int, length: int) -> int | None:
+    """Index of the next run of exactly *length* backticks at or after *start*."""
+    i = start
+    size = len(text)
+    while i < size:
+        if text[i] != "`":
+            i += 1
+            continue
+        run = 1
+        while i + run < size and text[i + run] == "`":
+            run += 1
+        if run == length:
+            return i
+        i += run
+    return None
 
-    - Images: ``![](/absolute/path)`` — the markdown parser
-      handles loading the file via QtWebEngine's local file access.
-    - Audio:  a placeholder token, with the ``<audio>`` player appended to
+
+def _next_code_span(text: str, start: int) -> tuple[int, int] | None:
+    """``(begin, end)`` of the next inline code span, backticks included.
+
+    A span opens with a run of backticks and closes with a run of the **same**
+    length, which is what lets it hold shorter runs: ``` ``a ` b`` ``` shows one
+    backtick literally.  A run with no such closer is ordinary text.
+    """
+    i = start
+    size = len(text)
+    while i < size:
+        if text[i] != "`":
+            i += 1
+            continue
+        run = 1
+        while i + run < size and text[i + run] == "`":
+            run += 1
+        closer = _matching_backtick_run(text, i + run, run)
+        if closer is None:
+            i += run
+            continue
+        return i, closer + run
+    return None
+
+
+def _split_code(content: str) -> list[tuple[bool, str]]:
+    """Split into ``(is code, text)`` pieces whose join is *content* again.
+
+    "Code" is what markdown will not interpret: fenced blocks (three or more
+    backticks or tildes starting a line, closed by a run at least as long) and
+    inline spans.  Nothing inside either may be expanded into media, and no
+    placeholder has to pass through the markdown renderer to keep it so.
+    """
+    pieces: list[tuple[bool, str]] = []
+
+    def flush_prose(text: str) -> None:
+        position = 0
+        while text:
+            span = _next_code_span(text, position)
+            if span is None:
+                pieces.append((False, text[position:]))
+                return
+            begin, end = span
+            if begin > position:
+                pieces.append((False, text[position:begin]))
+            pieces.append((True, text[begin:end]))
+            position = end
+
+    prose: list[str] = []
+    lines = content.splitlines(keepends=True)
+    i = 0
+    while i < len(lines):
+        opened = _fence_open(lines[i])
+        if opened is None:
+            prose.append(lines[i])
+            i += 1
+            continue
+        char, length, _lang = opened
+        close = i + 1
+        while close < len(lines) and not _fence_closed(lines[close], char, length):
+            close += 1
+        if close >= len(lines):
+            # Not closed, so not a fence; markdown-it decides what it is.
+            prose.append(lines[i])
+            i += 1
+            continue
+        flush_prose("".join(prose))
+        prose = []
+        pieces.append((True, "".join(lines[i : close + 1])))
+        i = close + 1
+    flush_prose("".join(prose))
+    return pieces
+
+
+def _expand_file_references(content: str, audio: list[str] | None = None) -> str:
+    """Expand ``[file: /path]`` outside code into markdown media.
+
+    - Images: ``![](/absolute/path)`` — the markdown parser handles loading the
+      file via QtWebEngine's local file access.
+    - Audio: a placeholder token, with the ``<audio>`` player appended to
       *audio*; ``format_content_to_html`` swaps it in after parsing.
-    - Other:  left as-is.
+    - Other: left as-is.
 
     Paths are URL-encoded to handle spaces and special characters.
-
-    Content inside inline code spans (``...``) and fenced code blocks
-    (```...```) is preserved as-is so that quoted or backtick-escaped
-    references are never accidentally expanded.
     """
     from urllib.parse import quote as _url_quote, unquote as _url_unquote
-    _NONCE = "\x00FILEREF_SKIP_"
-    protected: dict[str, str] = {}
-
-    def _protect(m: re.Match) -> str:
-        key = f"{_NONCE}{len(protected)}\x00"
-        protected[key] = m.group(0)
-        return key
-
-    content = re.sub(r"(?s)```.*?```", _protect, content)
-    content = re.sub(r"`(?:[^`]|\\`)*?`", _protect, content)
 
     pattern = re.compile(r"\[file: ([^\]]+)\]")
 
@@ -122,9 +247,8 @@ def _render_file_references(content: str, audio: list[str] | None = None) -> str
         name = Path(path).name
 
         if ext in _IMG_EXTS:
-            # Use the raw absolute path — markdown-it commonmark does
-            # not parse file:/// URIs, but resolves /absolute/paths
-            # correctly against the QUrl("file:///") base URL.
+            # Use the raw absolute path — markdown-it commonmark does not parse
+            # file:/// URIs, but resolves /absolute/paths against the base URL.
             return f"![{escape(name)}]({_url_quote(_url_unquote(path), safe='/')})"
 
         if ext in _AUDIO_EXTS:
@@ -166,12 +290,19 @@ def _render_file_references(content: str, audio: list[str] | None = None) -> str
         return match.group(0)
 
     html_tag_re = re.compile(r'<(img|audio)([^>]*)>', re.IGNORECASE)
-    content = html_tag_re.sub(_replace_html_tag, content)
+    return html_tag_re.sub(_replace_html_tag, content)
 
-    for key, original in protected.items():
-        content = content.replace(key, original)
 
-    return content
+def _render_file_references(content: str, audio: list[str] | None = None) -> str:
+    """Replace ``[file: /path/to/file.ext]`` with native markdown, outside code.
+
+    Code spans and fenced blocks are left exactly as written: a reference
+    quoted as an example is text, not a picture.
+    """
+    return "".join(
+        text if is_code else _expand_file_references(text, audio)
+        for is_code, text in _split_code(content)
+    )
 
 
 def format_content_to_html(content: str) -> str:
@@ -183,24 +314,20 @@ def format_content_to_html(content: str) -> str:
     audio_players: list[str] = []
     content = _render_file_references(content, audio_players)
 
-    segments = _split_out_code_fences(content)
     out: list[str] = []
-    fence_re = re.compile(r"^```(\w+)?\n(.*)\n```$", re.DOTALL)
-
-    for seg in segments:
-        seg = seg or ""
-        m = fence_re.match(seg.strip())
-        if m:
-            lang = (m.group(1) or "").strip().lower()
-            code = m.group(2) or ""
-            lang_class = f" language-{lang}" if lang else ""
-            out.append(
-                f'<pre class="code-block"><code class="{lang_class}">'
-                f"{escape(code)}"
-                f"</code></pre>"
-            )
-        else:
+    for lang, seg in _split_out_code_fences(content):
+        if lang is None:
             out.append(_md.render(seg))
+            continue
+        lang_class = f" language-{lang}" if lang else ""
+        # The closing fence's own newline is not part of the code; a blank line
+        # inside the fence is.
+        code = seg.removesuffix("\n")
+        out.append(
+            f'<pre class="code-block"><code class="{lang_class}">'
+            f"{escape(code)}"
+            f"</code></pre>"
+        )
 
     html = "".join(out)
     for index, player in enumerate(audio_players):
@@ -218,7 +345,7 @@ def _safe_paragraph_boundary(text: str, start: int = 0) -> int:
     blank lines of its own).  Returns *start* when nothing is safe to format
     yet.
     """
-    in_fence = False
+    fence: tuple[str, int] | None = None
     in_math = False
     depth = 0
     last = start
@@ -226,21 +353,28 @@ def _safe_paragraph_boundary(text: str, start: int = 0) -> int:
     offset = 0
     for position, line in enumerate(lines):
         stripped = line.strip()
-        if stripped.startswith(("```", "~~~")):
-            in_fence = not in_fence
-        elif not in_fence:
-            in_math = _toggled_display_math(stripped, in_math)
-            if not in_math:
-                if stripped.startswith(("\\begin{", "\\[")):
-                    depth += 1
-                elif stripped.startswith(("\\end{", "\\]")):
-                    depth = max(0, depth - 1)
-                elif stripped == "" and depth == 0 and offset > start:
-                    following = next(
-                        (x for x in lines[position + 1:] if x.strip()), ""
-                    )
-                    if not following.startswith("    "):
-                        last = offset
+        if fence is not None:
+            if _fence_closed(line, fence[0], fence[1]):
+                fence = None
+            offset += len(line)
+            continue
+        opened = _fence_open(line)
+        if opened is not None:
+            fence = (opened[0], opened[1])
+            offset += len(line)
+            continue
+        in_math = _toggled_display_math(stripped, in_math)
+        if not in_math:
+            if stripped.startswith(("\\begin{", "\\[")):
+                depth += 1
+            elif stripped.startswith(("\\end{", "\\]")):
+                depth = max(0, depth - 1)
+            elif stripped == "" and depth == 0 and offset > start:
+                following = next(
+                    (x for x in lines[position + 1:] if x.strip()), ""
+                )
+                if not following.startswith("    "):
+                    last = offset
         offset += len(line)
     return last
 
