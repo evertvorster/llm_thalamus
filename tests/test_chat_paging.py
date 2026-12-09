@@ -467,6 +467,54 @@ class TestTheBudgetIsAHardBound:
 
 
 # ═══════════════════════════════════════════════════════════════════
+#  A reply is formatted as it arrives
+# ═══════════════════════════════════════════════════════════════════
+
+
+class TestParagraphsFormatAsTheyArrive:
+    """A streaming reply used to be plain text until the turn ended, then
+    reflowed into markdown in one go.  A paragraph handed over once it ends
+    keeps the text being written plain and everything before it formatted."""
+
+    def test_a_finished_paragraph_goes_over_formatted(self, chat):
+        chat.begin_block(7, 0, "reply")
+        chat.append_block_delta(7, 0, "reply", "hello *there*")
+        assert any("thalamusAppendAssistantDelta" in js
+                   for js in chat._view.page().js)
+
+        chat._view.page().js.clear()
+        chat.append_block_delta(7, 0, "reply", "\n\nnext para")
+
+        emitted = "\n".join(chat._view.page().js)
+        assert "thalamusAppendRich" in emitted
+        assert "<em>there</em>" in emitted, "the paragraph was not formatted"
+        assert "next para" in emitted, "the text in progress must stay"
+
+    def test_a_delta_inside_a_paragraph_stays_plain(self, chat):
+        chat.begin_block(7, 0, "reply")
+        chat.append_block_delta(7, 0, "reply", "one *two")
+        chat._view.page().js.clear()
+
+        chat.append_block_delta(7, 0, "reply", "* three")
+
+        emitted = "\n".join(chat._view.page().js)
+        assert "thalamusAppendAssistantDelta" in emitted
+        assert "thalamusAppendRich" not in emitted
+
+    def test_a_loaded_page_gets_the_whole_block(self, chat):
+        chat.begin_block(7, 0, "reply")
+        chat.append_block_delta(7, 0, "reply", "para one\n\nstill writing")
+
+        chat._view.page().js.clear()
+        chat._on_load_finished(True)
+
+        emitted = "\n".join(chat._view.page().js)
+        assert "thalamusSetBlock" in emitted
+        assert "<p>para one</p>" in emitted
+        assert "still writing" in emitted
+
+
+# ═══════════════════════════════════════════════════════════════════
 #  One load at a time
 # ═══════════════════════════════════════════════════════════════════
 

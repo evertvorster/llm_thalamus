@@ -463,20 +463,51 @@ The positional signals this replaced (assistant stream start/delta/end,
 thinking started/delta/finished) inferred structure from adjacency, which is
 what produced text filed into the wrong bubble.
 
-**A full rebuild re-emits that same id.**  `messages_to_html` takes the set of
-blocks still streaming and renders each of them with
-`id="blk-{msg_seq}-{index}"` (plain text, no markdown yet).  Without it every
-delta after a rebuild appends to an element that no longer exists, and the reply
+**A full rebuild re-emits that same id**, with the block's content in the same
+two parts the delta path keeps it in (see §4.1).  Without the id, every delta
+after a rebuild appends to an element that no longer exists, and the reply
 looks frozen until the next rebuild — the renderer used to emit
 `assistant-stream-content` instead, an id nothing ever appended to.
 
-**A page load never triggers a render.**  Deltas that arrive while the page is
-loading are missing from the document that loads, so the load callback pushes
-the missing tail into each live block.  Re-rendering there instead is a loop —
-render, load, see the stream still live, render — which measured at ~54 reloads
-a second for the length of a reply, the document hidden on every pass and never
-a free frame to reveal it.  Nothing new became visible, which is what a frozen
-reply with a flickering page looks like from the outside.
+**A page load never triggers a render.**  The document that loads was built
+from the model at render time, so anything that arrived during the load is
+missing from it.  The load callback sets each live block from the model
+(`thalamusSetBlock`) rather than tracking how much of it the page already had:
+nothing can go missing, nothing is counted twice, and there is no bookkeeping
+to drift.  Re-rendering there instead is a loop — render, load, see the stream
+still live, render — which measured at ~54 reloads a second for the length of a
+reply, the document hidden on every pass and never a free frame to reveal it.
+
+#### 4.1 A reply is formatted as it arrives
+
+A streaming reply is two parts in the DOM:
+
+```html
+<div id="blk-1-0">
+  <div class="blk-rich"><p>formatted paragraphs…</p></div>
+  <div class="blk-tail" style="white-space: pre-wrap;">the paragraph being written</div>
+</div>
+```
+
+When a delta completes a paragraph, the paragraph is formatted and handed over
+(`thalamusAppendRich`), and the tail is replaced by the text still in progress.
+Inside a paragraph, deltas are plain text appended to the tail.  So markdown,
+syntax highlighting and KaTeX appear as the reply is written, instead of the
+whole bubble reflowing at the end of the turn.
+
+The cut has to fall where markdown and LaTeX treat the two halves as separate
+blocks, which is what `_safe_paragraph_boundary` finds: a blank line, outside a
+fenced code block, a `$$` block (open on `$$`, closed by a line ending in
+`$$`), a `\\begin{}`/`\\[` environment, and not in front of an indented code
+block, which may contain blank lines of its own.
+
+Formatting is applied to the new nodes only: `renderMathNodes`,
+`highlightCodeBlocks` and `enhanceCodeBlocks` take a root and skip what they
+already did (`data-rendered`, `data-highlighted`), because running KaTeX twice
+on one node would take its rendered glyphs for TeX.
+
+At the end of the turn a **full `setHtml()` re-render** applies markdown,
+highlighting and KaTeX to the final, authoritative content.
 
 `thinking` and `reply` are the kinds the renderer draws; `tool` is a documented
 no-op here because tool rendering is keyed by `toolCallId` through
@@ -574,9 +605,9 @@ Consequences worth knowing:
 - **`scrollTop` is negative away from the bottom.**  "At the bottom" is
   `scrollTop >= 0`.
 - **The newest message is first in the DOM** so that it renders last on screen.
-  `messages_to_html` reverses its rows and `_render` emits page slices in
-  reverse.  Only the top-level rows reverse; what is inside a row keeps its
-  order.  Visual order is unchanged: oldest at the top, newest at the bottom.
+  `message_units` yields bubbles oldest first and `_render` joins the page's
+  bubbles in reverse.  Only the top-level rows reverse; what is inside a row
+  keeps its order.  Visual order is unchanged: oldest at the top, newest at the bottom.
 - **Live inserts prepend** (`insertAdjacentHTML('afterbegin')`); items inside a
   bubble still append.
 - **Scroll anchoring is left at its default (on).**  It is what keeps the

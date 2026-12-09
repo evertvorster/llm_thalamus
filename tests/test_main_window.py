@@ -926,7 +926,7 @@ class TestStreamingSurvivesARebuild:
         assert chat._render_pending is False
         assert renders == []
 
-    def test_deltas_that_arrived_during_the_load_are_appended(self, chat):
+    def test_deltas_that_arrived_during_the_load_reach_the_page(self, chat):
         chat.begin_block(7, 0, "reply")
         chat.append_block_delta(7, 0, "reply", "already built ")
         chat._render()  # the page on screen was built from the text so far
@@ -934,27 +934,33 @@ class TestStreamingSurvivesARebuild:
         chat._page_loaded = False
         chat.append_block_delta(7, 0, "reply", "arrived mid-load ")
 
-        appended: list[tuple[int, int, str]] = []
-        chat._append_block_delta_js = (
-            lambda seq, idx, text: appended.append((seq, idx, text))
+        written: list[tuple[int, int, str]] = []
+        chat._set_block_js = (
+            lambda seq, idx, text: written.append((seq, idx, text))
         )
         chat._on_load_finished(True)
 
-        # Only the missing tail: what the page already shows is not repeated.
-        assert appended == [(7, 0, "arrived mid-load ")]
+        # The block is set from the model, so nothing can go missing and
+        # nothing is counted twice: there is no "how much did the page
+        # already have" state to drift.
+        assert written == [(7, 0, "already built arrived mid-load ")]
 
-    def test_nothing_is_appended_when_no_delta_was_missed(self, chat):
+    def test_a_block_is_set_on_every_load_without_asking_for_a_render(self, chat):
         chat.begin_block(7, 0, "reply")
         chat.append_block_delta(7, 0, "reply", "all of it ")
         chat._render()
 
-        appended: list[tuple[int, int, str]] = []
-        chat._append_block_delta_js = (
-            lambda seq, idx, text: appended.append((seq, idx, text))
+        written: list[tuple[int, int, str]] = []
+        chat._set_block_js = (
+            lambda seq, idx, text: written.append((seq, idx, text))
         )
+        renders: list[int] = []
+        chat._render = lambda: renders.append(1)
+        chat._render_pending = False
         chat._on_load_finished(True)
 
-        assert appended == []
+        assert written == [(7, 0, "all of it ")]
+        assert renders == []
 
 
 class TestLiveTurnWiring:

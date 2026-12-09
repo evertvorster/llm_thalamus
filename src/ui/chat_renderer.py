@@ -208,6 +208,71 @@ def format_content_to_html(content: str) -> str:
     return _linkify_images(html)
 
 
+def _safe_paragraph_boundary(text: str, start: int = 0) -> int:
+    """Where a streamed reply can be formatted without seeing the rest.
+
+    A reply is written out paragraph by paragraph as it arrives, so the cut has
+    to fall where markdown and LaTeX treat the two halves as separate blocks: a
+    blank line, outside a fenced code block, a ``$$`` block or a ``\\begin{}``
+    environment, and not in front of an indented code block (which may hold
+    blank lines of its own).  Returns *start* when nothing is safe to format
+    yet.
+    """
+    in_fence = False
+    in_math = False
+    depth = 0
+    last = start
+    lines = text.splitlines(keepends=True)
+    offset = 0
+    for position, line in enumerate(lines):
+        stripped = line.strip()
+        if stripped.startswith(("```", "~~~")):
+            in_fence = not in_fence
+        elif not in_fence:
+            in_math = _toggled_display_math(stripped, in_math)
+            if not in_math:
+                if stripped.startswith(("\\begin{", "\\[")):
+                    depth += 1
+                elif stripped.startswith(("\\end{", "\\]")):
+                    depth = max(0, depth - 1)
+                elif stripped == "" and depth == 0 and offset > start:
+                    following = next(
+                        (x for x in lines[position + 1:] if x.strip()), ""
+                    )
+                    if not following.startswith("    "):
+                        last = offset
+        offset += len(line)
+    return last
+
+
+def _toggled_display_math(stripped: str, in_math: bool) -> bool:
+    """Display-math state after this line: ``$$`` opens, and closes on a line
+    that ends with ``$$`` (or on a ``$$`` line of its own)."""
+    if stripped == "$$":
+        return not in_math
+    if in_math:
+        return not stripped.endswith("$$")
+    if stripped.startswith("$$"):
+        return not (len(stripped) > 4 and stripped.endswith("$$"))
+    return in_math
+
+
+def _streaming_block_html(anchor: str, text: str) -> str:
+    """A reply still being written: whole paragraphs formatted, the rest plain.
+
+    The paragraph in progress stays text, so markdown never has to guess at
+    half a construct (``**bold`` with no closing stars, a table with no
+    header), and the formatted part is never re-parsed as it grows.
+    """
+    cut = _safe_paragraph_boundary(text)
+    rich = format_content_to_html(text[:cut]) if cut else ""
+    return (
+        f'<div{anchor}><div class="blk-rich">{rich}</div>'
+        f'<div class="blk-tail" style="white-space: pre-wrap;">'
+        f"{escape(text[cut:])}</div></div>"
+    )
+
+
 _IMG_TAG = re.compile(r"<img\b[^>]*>", re.IGNORECASE)
 _SRC_ATTR = re.compile(r'\bsrc="([^"]+)"')
 
@@ -613,15 +678,15 @@ function prettifyJsonBlocks() {
     });
 }
 
-function highlightCodeBlocks() {
+function highlightCodeBlocks(root) {
     if (typeof hljs === "undefined") return;
-    document.querySelectorAll('pre.code-block > code').forEach(function(block) {
-        hljs.highlightElement(block);
-    });
+    (root || document)
+        .querySelectorAll('pre.code-block > code:not([data-highlighted])')
+        .forEach(function(block) { hljs.highlightElement(block); });
 }
 
-function enhanceCodeBlocks() {
-    document.querySelectorAll('pre.code-block').forEach(function(pre) {
+function enhanceCodeBlocks(root) {
+    (root || document).querySelectorAll('pre.code-block').forEach(function(pre) {
         if (pre.querySelector('.copy-code-btn')) return;
         var button = document.createElement('button');
         button.type = 'button'; button.className = 'copy-code-btn';
@@ -667,18 +732,22 @@ function addBubbleCopyButtons() {
     });
 }
 
-function renderMathNodes() {
+function renderMathNodes(root) {
     if (typeof katex === "undefined" || !katex.render) return;
+    var scope = root || document;
     function renderNode(el, displayMode) {
-        if (!el) return;
+        /* Running twice would take the rendered glyphs for TeX; the marker is
+           what makes this callable on every paragraph the stream completes. */
+        if (!el || el.hasAttribute("data-rendered")) return;
         var tex = el.textContent || "";
         el.innerHTML = "";
+        el.setAttribute("data-rendered", "1");
         try { katex.render(tex, el, { displayMode: displayMode, throwOnError: false }); }
         catch(e) { el.textContent = tex; }
     }
-    Array.from(document.getElementsByTagName("eq")).forEach(function(el) { renderNode(el, false); });
-    Array.from(document.getElementsByTagName("eqn")).forEach(function(el) { renderNode(el, true); });
-    document.querySelectorAll("div.math.amsmath").forEach(function(el) { renderNode(el, true); });
+    Array.from(scope.getElementsByTagName("eq")).forEach(function(el) { renderNode(el, false); });
+    Array.from(scope.getElementsByTagName("eqn")).forEach(function(el) { renderNode(el, true); });
+    scope.querySelectorAll("div.math.amsmath").forEach(function(el) { renderNode(el, true); });
 }
 
 /* ── Streaming helpers ─────────────────────────────────────── */
@@ -744,11 +813,62 @@ window.thalamusUpdateTool = function(cardId, bodyHtml) {
     } catch (e) { return false; }
 };
 
+/* A live reply is two parts: the paragraphs whose text has ended, already
+   formatted, and the one being written, kept as plain text.  Formatting as the
+   stream moves on means the reader sees markdown and maths as they arrive
+   instead of a reflow at the end. */
+function _blockParts(el) {
+    var rich = el.querySelector(':scope > .blk-rich');
+    var tail = el.querySelector(':scope > .blk-tail');
+    if (!rich || !tail) {
+        el.textContent = "";
+        el.insertAdjacentHTML('afterbegin',
+            '<div class="blk-rich"></div>' +
+            '<div class="blk-tail" style="white-space: pre-wrap;"></div>');
+        rich = el.querySelector(':scope > .blk-rich');
+        tail = el.querySelector(':scope > .blk-tail');
+    }
+    return [rich, tail];
+}
+
+function _formatStreamedNodes(root) {
+    highlightCodeBlocks(root);
+    enhanceCodeBlocks(root);
+    renderMathNodes(root);
+}
+
 window.thalamusAppendAssistantDelta = function(targetId, deltaText) {
     try {
         var el = document.getElementById(targetId);
         if (!el) return false;
-        el.appendChild(document.createTextNode(deltaText));
+        _blockParts(el)[1].appendChild(document.createTextNode(deltaText));
+        return true;
+    } catch(e) { return false; }
+};
+
+/* A paragraph ended: append its formatted form and hand over the text still
+   being written, which replaces the plain tail. */
+window.thalamusAppendRich = function(targetId, html, tailText) {
+    try {
+        var el = document.getElementById(targetId);
+        if (!el) return false;
+        var parts = _blockParts(el);
+        parts[0].insertAdjacentHTML('beforeend', html);
+        parts[1].textContent = tailText;
+        _formatStreamedNodes(parts[0]);
+        return true;
+    } catch(e) { return false; }
+};
+
+/* The whole block at once, for a page that has just loaded. */
+window.thalamusSetBlock = function(targetId, richHtml, tailText) {
+    try {
+        var el = document.getElementById(targetId);
+        if (!el) return false;
+        var parts = _blockParts(el);
+        parts[0].innerHTML = richHtml;
+        parts[1].textContent = tailText;
+        _formatStreamedNodes(parts[0]);
         return true;
     } catch(e) { return false; }
 };
@@ -825,7 +945,9 @@ window._beginBlockBubble = function(msgSeq, contentIndex, kind) {
             container.insertAdjacentHTML('afterbegin',
                 '<div class="message-row assistant">' +
                 '<div class="bubble assistant latest">' +
-                '<div id="' + id + '" style="white-space: pre-wrap;"></div>' +
+                '<div id="' + id + '">' +
+                '<div class="blk-rich"></div>' +
+                '<div class="blk-tail" style="white-space: pre-wrap;"></div></div>' +
                 '</div></div>');
             addBubbleCopyButtons();
             /* "latest" belongs on the newest assistant bubble, which in a
@@ -1623,13 +1745,10 @@ def _turn_bubble_html(
 
     anchor = _block_anchor(msg, live_blocks)
     if anchor:
-        # Still streaming: plain text into the element the delta path
-        # appends to, carrying that same id so a later render lands in the
-        # same place.  Markdown comes at the end, on the finished turn.
-        body_html = (
-            f'<div{anchor} style="white-space: pre-wrap;">'
-            f'{escape(content)}</div>'
-        )
+        # Still streaming: completed paragraphs formatted, the one in progress
+        # as plain text, under the id the delta path appends to so a later
+        # render lands in the same place.
+        body_html = _streaming_block_html(anchor, content)
     else:
         body_html = format_content_to_html(content)
 
@@ -2050,10 +2169,10 @@ class ChatRenderer(QWidget):
         # Set while the agent run is in flight.  A running tool has no
         # streaming block, so this is what keeps the live tail open for it.
         self._turn_live: bool = False
-        # How much of each live block the page currently on screen was built
-        # from.  Anything beyond that arrived while the page was loading and
-        # still has to be pushed into the DOM (see ``_on_load_finished``).
-        self._built_block_chars: dict[tuple[int, int], int] = {}
+        # How much of each live reply the page on screen has *formatted*.  The
+        # rest of the block is plain text until its paragraph ends (see
+        # ``_safe_paragraph_boundary``).
+        self._rich_block_chars: dict[tuple[int, int], int] = {}
 
         # ── Render control ───────────────────────────────────────
         self._batch_mode: bool = False
@@ -2365,7 +2484,7 @@ class ChatRenderer(QWidget):
                 # A tool printing output never rebuilds the page.  The card is
                 # rewritten in place, and if it is not in the document yet - a
                 # render is still loading - the load callback pushes the
-                # current body (``_sync_running_tools``).  Asking for a render
+                # current body (``_sync_tool_cards``).  Asking for a render
                 # here instead is self-sustaining: the render starts a load, the
                 # next chunk arrives while it loads, that queues another render,
                 # and the page never stops reloading.
@@ -2438,7 +2557,11 @@ class ChatRenderer(QWidget):
         key = "content" if kind == "reply" else "text"
         msg[key] = msg.get(key, "") + text
         self._invalidate_units_at_msg(msg)
-        if self._page_loaded:
+        if not self._page_loaded:
+            return
+        if kind == "reply":
+            self._append_reply_delta_js(msg_seq, index, str(msg[key]), text)
+        else:
             self._append_block_delta_js(msg_seq, index, text)
 
     def end_block(
@@ -2451,6 +2574,7 @@ class ChatRenderer(QWidget):
         screen.
         """
         msg = self._streaming_blocks.pop((msg_seq, index), None)
+        self._rich_block_chars.pop((msg_seq, index), None)
         if msg is None:
             print(
                 f"[chat_renderer] end for unknown block "
@@ -2532,7 +2656,7 @@ class ChatRenderer(QWidget):
         self._forget_units()
         self._page_index = 0
         self._streaming_blocks.clear()
-        self._built_block_chars.clear()
+        self._rich_block_chars.clear()
         self._render()
 
     # ── Internal helpers ─────────────────────────────────────────
@@ -2789,10 +2913,10 @@ class ChatRenderer(QWidget):
         self._page_loaded = False
         self._loading = True
 
-        # Remember how much of each live block this page is built from, so the
-        # load callback knows which deltas it still has to push in.
-        self._built_block_chars = {
-            key: len(self._block_text(block))
+        # Remember how much of each live reply this page holds formatted: the
+        # delta path appends the rest as plain text from there.
+        self._rich_block_chars = {
+            key: _safe_paragraph_boundary(self._block_text(block))
             for key, block in self._streaming_blocks.items()
         }
 
@@ -2830,7 +2954,7 @@ class ChatRenderer(QWidget):
         """Rewrite a running tool card in the page, instead of re-rendering it.
 
         Does nothing when the card is not in the document: either a render is
-        still loading, and ``_sync_running_tools`` will put the current body
+        still loading, and ``_sync_tool_cards`` will put the current body
         there, or the card is on a page that is not on screen, where the next
         render brings it up to date.  A render request here would be answered
         by another load, and the loads would never stop while a tool prints.
@@ -2915,6 +3039,46 @@ class ChatRenderer(QWidget):
                     item, collapse=False, collapsed=not open_now
                 )
 
+    def _append_reply_delta_js(
+        self, msg_seq: int, index: int, text: str, delta: str
+    ) -> None:
+        """Push a reply delta, formatting every paragraph the stream finished.
+
+        The page holds the formatted paragraphs plus the one being written as
+        plain text.  A delta that crosses a paragraph break hands over the new
+        paragraph's formatted form and the text still in progress; anything
+        else is plain text appended to the tail.
+        """
+        key = (msg_seq, index)
+        done = self._rich_block_chars.get(key, 0)
+        cut = _safe_paragraph_boundary(text, done) if len(text) > done else done
+        if cut > done:
+            self._view.page().runJavaScript(
+                "window.thalamusAppendRich("
+                + json.dumps(f"blk-{msg_seq}-{index}") + ","
+                + json.dumps(format_content_to_html(text[done:cut])) + ","
+                + json.dumps(text[cut:]) + ")"
+            )
+            self._rich_block_chars[key] = cut
+        else:
+            self._append_block_delta_js(msg_seq, index, delta)
+
+    def _set_block_js(self, msg_seq: int, index: int, text: str) -> None:
+        """Put a live reply's whole content into the page.
+
+        Used by the load callback: the document is fresh, so what is on screen
+        is whatever the model held when it was built.  Not a re-render — see
+        ``_on_load_finished``.
+        """
+        cut = _safe_paragraph_boundary(text)
+        self._view.page().runJavaScript(
+            "window.thalamusSetBlock("
+            + json.dumps(f"blk-{msg_seq}-{index}") + ","
+            + json.dumps(format_content_to_html(text[:cut]) if cut else "") + ","
+            + json.dumps(text[cut:]) + ")"
+        )
+        self._rich_block_chars[(msg_seq, index)] = cut
+
     def _append_block_delta_js(
         self, msg_seq: int, index: int, text: str
     ) -> None:
@@ -2958,20 +3122,18 @@ class ChatRenderer(QWidget):
             )
             return
 
-        # Deltas that arrived while the page was loading are not in the page
-        # that just loaded, so push the missing tail into each live block.
+        # The document that just loaded was built from the model at render
+        # time; anything that arrived during the load is missing from it.  Each
+        # live block is set from the model instead of tracking how much of it
+        # the page already had.
         #
         # This must not be a re-render.  A render here loads the page, finds
         # the stream still live, renders again on the next load, and so on:
         # measured at ~54 reloads a second for as long as a reply streamed,
         # with the document hidden each time and never a free frame to reveal
-        # it.  Appending is bounded by what actually arrived.
-        for key, msg in self._streaming_blocks.items():
-            text = self._block_text(msg)
-            missed = text[self._built_block_chars.get(key, 0):]
-            if missed:
-                self._append_block_delta_js(key[0], key[1], missed)
-            self._built_block_chars[key] = len(text)
+        # it.
+        for (msg_seq, index), msg in self._streaming_blocks.items():
+            self._set_block_js(msg_seq, index, self._block_text(msg))
 
         self._sync_tool_cards()
         self._view.page().runJavaScript("enhanceCodeBlocks()")

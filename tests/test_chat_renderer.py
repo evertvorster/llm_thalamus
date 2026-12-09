@@ -28,6 +28,8 @@ from ui.chat_renderer import (
     _page_controls_html,
     _split_out_code_fences,
     _summary_from_args,
+    _safe_paragraph_boundary,
+    _streaming_block_html,
     format_content_to_html,
     message_units,
 )
@@ -309,7 +311,7 @@ class TestExtractResultText:
 
 
 # ═══════════════════════════════════════════════════════════════════
-#  messages_to_html — basic turn rendering
+#  message_units — basic turn rendering
 # ═══════════════════════════════════════════════════════════════════
 
 class TestMessagesToHtmlEmpty:
@@ -872,7 +874,7 @@ class TestEdgeCases:
         assert "line2" in html
 
     def test_none_content(self):
-        """messages_to_html should handle None content gracefully."""
+        """A turn with no content should render an empty bubble, not crash."""
         html = _html([{
             "kind": "turn", "role": "human",
             "content": None,
@@ -943,6 +945,35 @@ class TestImageLinks:
 
         assert "<a class" not in html
         assert "&lt;img" in html
+
+
+class TestWhereAReplyCanBeSplit:
+    """A streaming reply is formatted paragraph by paragraph, so the cut has to
+    fall outside every construct that can contain a blank line."""
+
+    @pytest.mark.parametrize("text,cut", [
+        ("no break yet", 0),
+        ("first para\n\nsecond", 11),
+        ("a\n\n```\nx\n\ny\n```\n\nafter", 16),      # fenced code
+        ("a\n\n$$\nx\n\ny\n$$\n\nafter", 14),         # $$ on its own lines
+        ("a\n\n$$x\n\ny$$\n\nafter", 12),              # $$ opens a block
+        ("a\n\n$$x\n\n", 2),                             # ... still open
+        ("a\n\n\\begin{align}x\n\ny\\end{align}\n\nafter", 2),
+        ("a\n\n    code\n\nb", 12),                      # indented code kept whole
+    ])
+    def test_cut_points(self, text, cut):
+        assert _safe_paragraph_boundary(text) == cut
+
+    def test_nothing_past_the_start_is_offered_twice(self):
+        text = "one\n\ntwo\n\nthree"
+        first = _safe_paragraph_boundary(text)
+        assert _safe_paragraph_boundary(text, first) == first
+
+    def test_a_streaming_block_is_formatted_up_to_the_last_paragraph(self):
+        html = _streaming_block_html(' id="blk-1-0"', "a *b*\n\nc")
+        assert '<div class="blk-rich"><p>a <em>b</em></p>' in html
+        assert 'class="blk-tail"' in html
+        assert "c" in html.split('class="blk-tail"')[1]
 
 
 class TestDividingOversizedBubbles:
