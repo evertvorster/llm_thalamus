@@ -962,7 +962,12 @@ class TestStreamingSurvivesARebuild:
     @pytest.fixture
     def chat(self, qapp):
         from ui.chat_renderer import ChatRenderer
-        return ChatRenderer()
+        renderer = ChatRenderer()
+        # A renderer in the app has long finished loading its first document
+        # by the time a turn streams; finish it here, or the tests race the
+        # one-load-at-a-time rule instead of testing the streaming paths.
+        renderer._on_load_finished(True)
+        return renderer
 
     def test_loading_the_page_does_not_re_render(self, chat):
         chat.begin_block(7, 0, "reply")

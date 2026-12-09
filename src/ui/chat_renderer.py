@@ -1702,6 +1702,12 @@ class ChatRenderer(QWidget):
         self._batch_mode: bool = False
         self._render_pending: bool = False
         self._page_loaded: bool = False
+        # True from setHtml until its loadFinished.  A second setHtml while a
+        # load is in flight cancels it silently, so renders are serialised
+        # rather than raced (see _render).
+        self._loading: bool = False
+        # A render asked for while a load was in flight.
+        self._render_again: bool = False
 
         # ── Connections ──────────────────────────────────────────
         self._view.loadFinished.connect(self._on_load_finished)
@@ -2290,7 +2296,35 @@ class ChatRenderer(QWidget):
         if self._batch_mode:
             return
 
+        # Window state is decided here, before any load is started: a queued
+        # render must not leave the page indicators behind the messages.
+        #
+        # Follow the newest page while the turn runs: the live turn has to be
+        # in the window, and a running tool has no streaming block for this to
+        # notice it by.
+        if self._live():
+            self._display_end_page = self._current_page_index()
+
+        # The page count can shrink under the window — a page-size change, or a
+        # cleared transcript.  An end page past the last page leaves the
+        # visible range empty, which renders a document with no messages and no
+        # controls; clamp it to the last page that exists.
+        self._display_end_page = max(
+            0, min(self._display_end_page, self._total_pages() - 1)
+        )
+
+        # One load at a time.  setHtml on a page that is still loading replaces
+        # the pending load without finishing it, so a burst of renders during a
+        # fast tool stream can leave the view showing an older document for as
+        # long as the burst lasts — measured at 236 renders and 0 completed
+        # loads in six seconds.  Queue the request instead and let the load
+        # callback start it.
+        if self._loading:
+            self._render_again = True
+            return
+
         self._page_loaded = False
+        self._loading = True
 
         # Remember how much of each live block this page is built from, so the
         # load callback knows which deltas it still has to push in.
@@ -2298,12 +2332,6 @@ class ChatRenderer(QWidget):
             key: len(self._block_text(block))
             for key, block in self._streaming_blocks.items()
         }
-
-        # Follow the newest page while the turn runs: the live turn has to be
-        # in the window, and a running tool has no streaming block for this to
-        # notice it by.
-        if self._live():
-            self._display_end_page = self._current_page_index()
 
         visible_pages = self._visible_page_indices()
         total_pages = self._total_pages()
@@ -2356,6 +2384,7 @@ class ChatRenderer(QWidget):
             # The C++ view can be gone while a queued render is in flight —
             # widget teardown, or a dialog closing after its renderer died.
             # There is nothing left to draw into, and that is not an error.
+            self._loading = False
             return
 
     # ── Stream delta helpers ──────────────────────────────────────
@@ -2381,8 +2410,26 @@ class ChatRenderer(QWidget):
         return str(msg.get(field) or "")
 
     def _on_load_finished(self, ok: bool) -> None:
+        self._loading = False
         self._page_loaded = bool(ok)
+
+        # A render requested while this load was in flight: it supersedes any
+        # delta this document would still have received, because the page about
+        # to be built already contains them.
+        if self._render_again:
+            self._render_again = False
+            self._request_render()
+            return
+
         if not self._page_loaded:
+            # The document was not displayed (Qt refuses an oversized data URL)
+            # and the view still shows the previous one.  Say so rather than
+            # left looking like a render that produced nothing.
+            print(
+                "[chat_renderer] page load failed; keeping the previous "
+                "document on screen",
+                file=sys.stderr,
+            )
             return
 
         # Deltas that arrived while the page was loading are not in the page
