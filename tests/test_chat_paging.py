@@ -2,12 +2,15 @@
 
 The renderer hands one whole document to ``QWebEngineView.setHtml`` per
 render, and Qt refuses a document whose percent-encoded data URL passes 2 MB.
-Two failures follow from that and are pinned here:
+That is why a page is *whatever fits the budget* rather than a count of
+messages, and the tests here pin the properties that makes the budget safe:
 
-* a window left pointing past the last page renders no messages and no
-  controls at all, and only a new user turn moves it back;
-* renders delivered faster than a page loads cancel each other, so the
-  document on screen stops advancing while a tool streams.
+* no page — and therefore no document — exceeds the budget;
+* every message is on exactly one page: paging never drops content, however
+  the transcript grows;
+* a bubble too big for a page is divided across pages rather than discarded;
+* the page on screen stays inside the transcript when the count changes, and
+  a render asked for during a load waits for it.
 
 These use a stub view: what is under test is the renderer's own decisions,
 not Chromium's parsing.
@@ -81,30 +84,172 @@ def settle(chat) -> None:
     raise AssertionError("renderer never settled")
 
 
-class TestWindowStaysInsideTheTranscript:
-    def test_page_size_change_keeps_the_window_on_a_page(self, chat):
-        """Raising messages-per-page shrinks the page count under the window.
+def page_bytes_for(chat, bubbles: int, size: int) -> int:
+    """A budget that holds *bubbles* of *size* encoded bytes."""
+    return chat._doc_overhead + bubbles * size + 1
 
-        The end page used to be left behind, the visible range came back
-        empty, and the user saw a cleared screen with no controls until they
-        sent a message.
+
+def units_of(chat):
+    """The packed pages, as the messages each one covers."""
+    layout = chat._layout()
+    return [[chat._units[u][0] for u in page] for page in layout]
+
+
+# ═══════════════════════════════════════════════════════════════════
+#  Packing
+# ═══════════════════════════════════════════════════════════════════
+
+
+class TestPagesArePackedToTheBudget:
+    def test_no_page_exceeds_the_budget(self, chat):
+        chat.configure(page_bytes=page_bytes_for(chat, 2, 4000))
+        chat.begin_batch()
+        for i in range(12):
+            chat.add_turn("human", f"question {i} " + "x" * 3000)
+            chat.add_turn("you", f"answer {i} " + "y" * 3000)
+        chat.end_batch()
+
+        budget = chat._content_budget()
+        for page in chat._layout():
+            assert sum(chat._units[u][2] for u in page) <= budget
+
+    def test_every_message_is_on_the_pages(self, chat):
+        """Paging never drops content, whatever the tool calls did to the size."""
+        chat.configure(page_bytes=page_bytes_for(chat, 1, 4000))
+        chat.begin_batch()
+        for i in range(10):
+            chat.add_turn("human", f"question {i} " + "x" * 3000)
+            for call in range(3):
+                cid = f"t{i}-{call}"
+                chat.upsert_tool_event(cid, {
+                    "event_type": "tool_call", "tool_call_id": cid,
+                    "tool_name": "bash", "args": {"command": "ls"},
+                })
+                chat.upsert_tool_event(cid, {
+                    "event_type": "tool_result", "tool_call_id": cid,
+                    "tool_name": "bash", "result": "y" * 3000, "ok": True,
+                })
+            chat.add_turn("you", f"answer {i} " + "z" * 3000)
+        chat.end_batch()
+
+        # Pages are contiguous over the bubbles, and every bubble is in one.
+        packed = [u for page in chat._layout() for u in page]
+        assert packed == list(range(len(chat._units)))
+
+        # Every turn has its text on the page its bubble landed on.
+        page_html = "\n".join(html for _k, html, _s, _h in chat._units)
+        for i in range(10):
+            assert f"question {i}" in page_html
+            assert f"answer {i}" in page_html
+
+    def test_a_bubble_over_the_budget_is_divided_not_dropped(self, chat):
+        """One turn with more tool output than a page holds."""
+        budget = page_bytes_for(chat, 1, 3000)
+        chat.configure(page_bytes=budget)
+        chat.add_turn("human", "read everything")
+        for call in range(10):
+            cid = f"t{call}"
+            chat.upsert_tool_event(cid, {
+                "event_type": "tool_call", "tool_call_id": cid,
+                "tool_name": "read", "args": {"path": f"/tmp/f{call}"},
+            })
+            chat.upsert_tool_event(cid, {
+                "event_type": "tool_result", "tool_call_id": cid,
+                "tool_name": "read", "result": f"body-of-{call} " + "y" * 3000,
+                "ok": True,
+            })
+        chat.add_turn("you", "done")
+
+        html = "\n".join(u[1] for u in chat._units)
+        for call in range(10):
+            assert f"body-of-{call}" in html, "a tool result was dropped"
+        assert len(chat._layout()) > 2, "the split bubble did not make pages"
+        assert "continued" in html
+
+    def test_one_huge_result_is_divided_across_parts(self, chat):
+        chat.configure(page_bytes=page_bytes_for(chat, 1, 20000))
+        chat.add_turn("human", "dump the file")
+        chat.upsert_tool_event("t1", {
+            "event_type": "tool_call", "tool_call_id": "t1",
+            "tool_name": "read", "args": {"path": "/tmp/big"},
+        })
+        body = "".join(f"line {i:05d}\n" for i in range(4000))
+        chat.upsert_tool_event("t1", {
+            "event_type": "tool_result", "tool_call_id": "t1",
+            "tool_name": "read", "result": body, "ok": True,
+        })
+        chat.add_turn("you", "that was big")
+
+        html = "\n".join(u[1] for u in chat._units)
+        assert "part 1/" in html
+        assert "part 2/" in html
+        # Every byte of the result is there, in order, across the parts: the
+        # bodies concatenated have to be the text that went in.
+        import re
+
+        bodies = re.findall(
+            r'<div class="aw-tool-body">(.*?)</div>', html, re.S
+        )
+        assert "".join(bodies) == body
+
+    def test_one_huge_reply_is_divided_across_parts(self, chat):
+        """A reply's own text over the budget, with no tool call to move."""
+        chat.configure(page_bytes=page_bytes_for(chat, 1, 20000))
+        chat.add_turn("human", "tell me everything")
+        body = "x" * 100_000
+        chat.add_turn("you", body)
+
+        html = "\n".join(u[1] for u in chat._units)
+        assert "part 1/" in html
+        assert "part 2/" in html
+        # Every character of the reply is on the pages, exactly once.
+        assert html.count("x") == len(body)
+
+    def test_a_page_breaks_before_a_human_turn(self, chat):
+        chat.configure(page_bytes=page_bytes_for(chat, 3, 3000))
+        chat.begin_batch()
+        for i in range(6):
+            chat.add_turn("human", f"question {i} " + "x" * 2000)
+            chat.add_turn("you", f"answer {i} " + "y" * 2000)
+        chat.end_batch()
+
+        roles = [
+            chat._messages[page[0]].get("role")
+            for page in units_of(chat)
+            if page
+        ]
+        assert roles[0] == "human"
+        assert all(role == "human" for role in roles[1:])
+
+
+# ═══════════════════════════════════════════════════════════════════
+#  The page on screen
+# ═══════════════════════════════════════════════════════════════════
+
+
+class TestWindowStaysInsideTheTranscript:
+    def test_a_budget_change_keeps_the_window_on_a_page(self, chat):
+        """Changing the budget changes the page count under the window.
+
+        The end page used to be left behind, the range came back empty, and
+        the user saw a cleared screen with no controls until they sent a
+        message.
         """
-        chat.configure(page_size=5, pages_displayed=1)
+        chat.configure(page_bytes=page_bytes_for(chat, 1, 3000))
         settle(chat)
         chat.begin_batch()
-        for i in range(40):
-            chat.add_turn("human", f"question {i}")
-            chat.add_turn("you", f"answer {i}")
+        for i in range(20):
+            chat.add_turn("human", f"question {i} " + "x" * 3000)
+            chat.add_turn("you", f"answer {i} " + "y" * 3000)
         chat.end_batch()
         settle(chat)
-        assert chat._visible_page_indices() == [7]
+        assert chat._total_pages() > 10
+        chat._page_index = chat._total_pages() - 1
 
-        chat.configure(page_size=10, pages_displayed=1)
+        chat.configure(page_bytes=page_bytes_for(chat, 20, 3000))
         settle(chat)
 
-        assert chat._total_pages() == 4
-        assert chat._display_end_page == 3
-        assert chat._visible_page_indices() == [3]
+        assert 0 <= chat._page_index < chat._total_pages()
 
     def test_clearing_the_transcript_leaves_a_valid_window(self, chat):
         chat.begin_batch()
@@ -116,8 +261,46 @@ class TestWindowStaysInsideTheTranscript:
         chat.clear()
         settle(chat)
 
-        assert chat._display_end_page == 0
-        assert chat._visible_page_indices() == [0]
+        assert chat._page_index == 0
+        assert chat._total_pages() == 1
+
+    def test_a_live_turn_brings_the_page_back_to_the_newest(self, chat):
+        chat.configure(page_bytes=page_bytes_for(chat, 1, 3000))
+        settle(chat)
+        chat.begin_batch()
+        for i in range(4):
+            chat.add_turn("human", f"question {i} " + "x" * 3000)
+            chat.add_turn("you", f"answer {i} " + "y" * 3000)
+        chat.end_batch()
+        settle(chat)
+        chat._page_index = 0
+
+        chat.set_turn_live(True)
+        chat._render()
+        settle(chat)
+
+        assert chat._page_index == chat._total_pages() - 1
+
+    def test_reading_back_is_not_undone_by_a_render(self, chat):
+        chat.configure(page_bytes=page_bytes_for(chat, 1, 3000))
+        settle(chat)
+        chat.begin_batch()
+        for i in range(4):
+            chat.add_turn("human", f"question {i} " + "x" * 3000)
+            chat.add_turn("you", f"answer {i} " + "y" * 3000)
+        chat.end_batch()
+        settle(chat)
+        chat._page_index = 1
+
+        chat._render()
+        settle(chat)
+
+        assert chat._page_index == 1
+
+
+# ═══════════════════════════════════════════════════════════════════
+#  One load at a time
+# ═══════════════════════════════════════════════════════════════════
 
 
 class TestOneLoadAtATime:

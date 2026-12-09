@@ -666,24 +666,22 @@ class TestApplyPaths:
         from PySide6.QtCore import QSettings
 
         dlg = self._dialog(chat, pi_settings[2])
-        dlg._pg_spin.setValue(7)
-        dlg._pd_spin.setValue(4)
+        dlg._pg_spin.setValue(700)
 
         dlg.close()  # what a titlebar X does
 
-        assert chat._page_size == 7
-        assert chat._pages_displayed == 4
+        assert chat._page_bytes == 700 * 1024
         s = QSettings("llm-thalamus", "llm-thalamus")
-        assert int(s.value("renderer/page_size")) == 7
+        assert int(s.value("renderer/page_bytes")) == 700 * 1024
 
     def test_cancel_still_discards(self, qapp, chat, pi_settings):
-        start = chat._page_size
+        start = chat._page_bytes
         dlg = self._dialog(chat, pi_settings[2])
-        dlg._pg_spin.setValue(start + 3)
+        dlg._pg_spin.setValue(start // 1024 - 3)
 
         dlg.reject()
 
-        assert chat._page_size == start
+        assert chat._page_bytes == start
 
     def test_system_theme_is_stored_as_chosen(self, qapp, chat, tmp_path, pi_settings):
         import json

@@ -354,10 +354,6 @@ def _decode_html_entities(text: str) -> str:
 # ═══════════════════════════════════════════════════════════════════
 
 _PAGE_NAV_CSS = """
-/* Page boundaries inside the transcript: a bare rule, in flow. */
-.page-divider {
-    border-top: 2px dashed var(--border); margin: 16px 0; height: 0;
-}
 /* The controls float at the foot of the transcript, out of the flow, so
    drawing new bubbles cannot move them. */
 .page-nav-float {
@@ -881,27 +877,12 @@ HTML_TEMPLATE = f"""<!DOCTYPE html>
 # ═══════════════════════════════════════════════════════════════════
 
 
-def _page_divider_html() -> str:
-    """A bare rule marking where one page of the transcript ends and the next
-    begins.
-
-    Deliberately carries no controls.  Those float at the foot of the
-    transcript instead (see ``_page_controls_html``), because an in-flow nav
-    moves every time a bubble is drawn above it.
-    """
-    return '<div class="page-divider"></div>'
-
-
-def _page_controls_html(
-    display_start: int,
-    display_end: int,
-    total_pages: int,
-) -> str:
-    """Prev / page counter / Next / Go, rendered once and floated."""
-    has_prev = display_start > 0
-    has_next = display_end < total_pages - 1
-    prev_page = display_start - 1 if has_prev else -1
-    next_page = display_end + 1 if has_next else -1
+def _page_controls_html(page_index: int, total_pages: int) -> str:
+    """Prev / page counter / Next / Go, floated over the transcript."""
+    has_prev = page_index > 0
+    has_next = page_index < total_pages - 1
+    prev_page = page_index - 1 if has_prev else -1
+    next_page = page_index + 1 if has_next else -1
 
     prev_html = (
         f'<a class="page-nav-prev" href="thalamus://navigate-page/{prev_page}">\u25c0 Prev</a>'
@@ -914,10 +895,7 @@ def _page_controls_html(
         else '<span class="page-nav-next" style="visibility:hidden">Next \u25b6</span>'
     )
 
-    if display_start == display_end:
-        label = f"Page {display_start + 1} / {total_pages}"
-    else:
-        label = f"Pages {display_start + 1}\u2013{display_end + 1} / {total_pages}"
+    label = f"Page {page_index + 1} / {total_pages}"
 
     goto = (
         f'<input class="page-nav-goto" type="text" placeholder="Go" '
@@ -1075,6 +1053,13 @@ _STRIP_TOP_PX = 28      # clear of the Copy button above it
 _STRIP_SLOT_PX = 52     # width: the wider of the Copy button and one icon
 _STRIP_ROW_PX = 22      # height of one stacked icon row
 
+# One page is on screen at a time and a page is whatever fits this budget.  Qt
+# refuses a document whose ``data:`` URL passes 2 MB — measured: 2,081,519
+# characters render nothing, 1,981,519 render — and the URL costs about 1.5x the
+# character count, so the budget is on encoded bytes with a quarter in hand.
+_DEFAULT_PAGE_BYTES = 1536 * 1024
+_MAX_PAGE_BYTES = 1536 * 1024
+
 
 def _bucket_count(kind: str, msgs: list[dict[str, Any]]) -> int:
     """How many items a category holds.
@@ -1117,6 +1102,7 @@ def _render_raw_activity_bubble(
     keep_last_open: bool = False,
     bare: bool = False,
     live_blocks: frozenset[tuple[int, int]] = frozenset(),
+    title: str | None = None,
 ) -> str:
     """Render non-turn messages (thinking, tool_stack, activity) as a single
     right-aligned raw-text bubble with a title.
@@ -1125,6 +1111,10 @@ def _render_raw_activity_bubble(
     compacted view builds one section per category: the caller buckets the
     messages and renders each bucket separately, so the renderer itself never
     has to know about buckets.
+
+    ``title`` overrides the bubble title.  A bubble that had to be split to fit
+    a page names its continuation that way, since "Agent work (5)" twice would
+    read as the same work printed again.
 
     Items are **collapsed by default**, so a bucket reads as a scannable list
     of headers you can open one at a time.  ``keep_last_open`` instead leaves
@@ -1241,6 +1231,12 @@ def _render_raw_activity_bubble(
             else:
                 summary = _summary_from_args(tn, args) if isinstance(args, dict) else ""
                 header = f"{display_name}: {summary}" if summary else display_name
+
+            # A result too large for one page is divided across parts; the
+            # card says which part it is showing.
+            part = item.get("_part")
+            if isinstance(part, tuple) and len(part) == 2:
+                header += f" \u00b7 part {part[0]}/{part[1]}"
 
             # Collect body (result text, status, errors).
             body_lines: list[str] = []
@@ -1387,7 +1383,8 @@ def _render_raw_activity_bubble(
     content_html = "\n".join(html_parts)
     if bare:
         return content_html
-    title = f"Agent work ({_item_count})" if _item_count > 0 else "Agent work"
+    if title is None:
+        title = f"Agent work ({_item_count})" if _item_count > 0 else "Agent work"
     return (
         f'<div class="message-row agent-work">'
         f'  <div class="bubble agent-work">'
@@ -1475,37 +1472,109 @@ def _icon_strip_min_height(icon_count: int) -> int:
 # ═══════════════════════════════════════════════════════════════════
 
 
-def messages_to_html(
-    messages: list[dict[str, Any]],
+def _turn_bubble_html(
+    msg: dict[str, Any],
+    lead: list[dict[str, Any]],
+    *,
     live_blocks: frozenset[tuple[int, int]] = frozenset(),
-    page_start: int = 0,
-    page_end: int | None = None,
+    latest: bool = False,
+) -> str:
+    """One turn's bubble, with the agent work before it as its icon strip."""
+    buckets = _bucket_messages(lead)
+    icons_html, detail_html, icon_count = _bucket_strip_html(buckets, live_blocks)
+
+    role = str(msg.get("role", "user") or "user")
+    content = str(msg.get("content", "") or "")
+    meta = msg.get("meta")
+
+    role_class = "user" if role == "human" else "assistant"
+    bubble_class = f"bubble {role_class}"
+    bubble_style = ""
+    if icons_html:
+        bubble_class += " has-icons"
+        bubble_style = (
+            f' style="padding-right: {_icon_strip_reserve()}px;'
+            f' min-height: {_icon_strip_min_height(icon_count)}px"'
+        )
+        if not content.strip():
+            # A turn that produced no prose - aborted, or pure tool work.
+            # "Icon-only" is a normal state, so it is styled to read as
+            # deliberate rather than as a bubble that failed to render.
+            bubble_class += " icons-only"
+    if latest and role == "you":
+        bubble_class += " latest"
+
+    anchor = _block_anchor(msg, live_blocks)
+    if anchor:
+        # Still streaming: plain text into the element the delta path
+        # appends to, carrying that same id so a later render lands in the
+        # same place.  Markdown comes at the end, on the finished turn.
+        body_html = (
+            f'<div{anchor} style="white-space: pre-wrap;">'
+            f'{escape(content)}</div>'
+        )
+    else:
+        body_html = format_content_to_html(content)
+
+    meta_html = f'<div class="meta">{escape(meta)}</div>' if meta else ""
+    icons_block = (
+        f'<div class="bubble-icons">{icons_html}</div>' if icons_html else ""
+    )
+    detail_block = (
+        f'<div class="bubble-detail" style="display:none">'
+        f'{detail_html}</div>'
+        if detail_html else ""
+    )
+    return (
+        f'<div class="message-row {role_class}">'
+        f'  <div class="{bubble_class}"{bubble_style}>{meta_html}{body_html}'
+        f'{icons_block}{detail_block}'
+        f'  </div>'
+        f'</div>'
+    )
+
+
+def _encoded_len(html: str) -> int:
+    """Bytes this HTML costs in the ``data:`` URL Qt navigates to.
+
+    That URL, not the character count, is what Chromium limits at 2 MB: HTML is
+    mostly spaces and markup, each of which percent-encodes to three
+    characters.  Measured on a real page, 926,434 characters cost 1,398,187 —
+    1.51x — with under 1% of it non-ASCII.
+    """
+    return len(QUrl.toPercentEncoding(html))
+
+
+def message_units(
+    messages: list[dict[str, Any]],
+    start: int = 0,
+    end: int | None = None,
+    live_blocks: frozenset[tuple[int, int]] = frozenset(),
     show_thinking: bool = True,
     show_tools: bool = True,
     live: bool = False,
-) -> str:
-    """Render a slice of messages to inner HTML (no wrapper).
+    budget: int | None = None,
+) -> list[tuple[int, str]]:
+    """One HTML string per bubble, oldest first, keyed by the last message it
+    covers.
 
-    Non-turn messages (thinking, tool_stack) between turns are captured
-    into a single raw-text bubble.  Pure function — no Qt, no side effects.
-    When *show_thinking* or *show_tools* is False, those message kinds
-    are omitted from the output.
+    The key is what lets a changed message drop exactly the bubbles it belongs
+    to: agent work is rendered inside the turn that follows it, so the unit
+    containing a tool stack is that turn's, and its key is at or after the
+    stack.
 
-    ``live`` says the agent is still mid-turn, so any trailing work with no
-    turn yet to attach to keeps its newest thinking block and newest tool call
-    expanded.
+    ``budget``, in encoded bytes, is what keeps a bubble from becoming a
+    document Qt refuses to display: a bubble over it is split across several
+    units, all carrying the same key so they invalidate together.
     """
-    if page_end is None:
-        page_end = len(messages)
+    if end is None:
+        end = len(messages)
+    end = min(end, len(messages))
 
-    end = min(page_end, len(messages))
+    units: list[tuple[int, str]] = []
+    lead: list[dict[str, Any]] = []
 
-    # Single pass: buffer non-turn messages and flush them as agent work
-    # before the turn that follows.
-    parts: list[str] = []
-    raw_buffer: list[dict[str, Any]] = []
-
-    for i in range(page_start, end):
+    for i in range(start, end):
         msg = messages[i]
         kind = str(msg.get("kind", "turn") or "turn")
 
@@ -1514,78 +1583,249 @@ def messages_to_html(
         if kind == "tool_stack" and not show_tools:
             continue
         if kind in _NON_TURN_KINDS or kind == "activity":
-            raw_buffer.append(msg)
+            lead.append(msg)
             continue
 
-        # Agent work attaches to the turn that follows it, as that bubble's
-        # icon strip — so it costs no row of its own.
-        buckets = _bucket_messages(raw_buffer)
-        raw_buffer.clear()
-        icons_html, detail_html, icon_count = _bucket_strip_html(
-            buckets, live_blocks
-        )
-
-        role = str(msg.get("role", "user") or "user")
-        content = str(msg.get("content", "") or "")
-        meta = msg.get("meta")
-
-        role_class = "user" if role == "human" else "assistant"
-        bubble_class = f"bubble {role_class}"
-        bubble_style = ""
-        if icons_html:
-            bubble_class += " has-icons"
-            bubble_style = (
-                f' style="padding-right: {_icon_strip_reserve()}px;'
-                f' min-height: {_icon_strip_min_height(icon_count)}px"'
+        latest = i == end - 1
+        html = _turn_bubble_html(msg, lead, live_blocks=live_blocks, latest=latest)
+        if budget is not None and _encoded_len(html) > budget:
+            parts = _split_bubble(
+                msg, lead, budget=budget, live_blocks=live_blocks, latest=latest
             )
-            if not content.strip():
-                # A turn that produced no prose - aborted, or pure tool work.
-                # "Icon-only" is a normal state, so it is styled to read as
-                # deliberate rather than as a bubble that failed to render.
-                bubble_class += " icons-only"
-        if i == end - 1 and role == "you":
-            bubble_class += " latest"
-
-        anchor = _block_anchor(msg, live_blocks)
-        if anchor:
-            # Still streaming: plain text into the element the delta path
-            # appends to, carrying that same id so a later render lands in the
-            # same place.  Markdown comes at the end, on the finished turn.
-            body_html = (
-                f'<div{anchor} style="white-space: pre-wrap;">'
-                f'{escape(content)}</div>'
-            )
+            units.extend((i, part) for part in parts)
         else:
-            body_html = format_content_to_html(content)
+            units.append((i, html))
+        lead = []
 
-        meta_html = f'<div class="meta">{escape(meta)}</div>' if meta else ""
-        icons_block = (
-            f'<div class="bubble-icons">{icons_html}</div>' if icons_html else ""
-        )
-        detail_block = (
-            f'<div class="bubble-detail" style="display:none">'
-            f'{detail_html}</div>'
-            if detail_html else ""
-        )
-        parts.append(
-            f'<div class="message-row {role_class}">'
-            f'  <div class="{bubble_class}"{bubble_style}>{meta_html}{body_html}'
-            f'{icons_block}{detail_block}'
-            f'  </div>'
-            f'</div>'
-        )
-
-    if raw_buffer:
+    if lead:
         bubble = _render_raw_activity_bubble(
-            raw_buffer, keep_last_open=live, live_blocks=live_blocks
+            lead, keep_last_open=live, live_blocks=live_blocks
         )
         if bubble:
-            parts.append(bubble)
+            units.append((end - 1, bubble))
+
+    return units
+
+
+def _split_bubble(
+    msg: dict[str, Any],
+    lead: list[dict[str, Any]],
+    *,
+    budget: int,
+    live_blocks: frozenset[tuple[int, int]] = frozenset(),
+    latest: bool = False,
+) -> list[str]:
+    """Render one bubble over as many parts as its content needs.
+
+    Splitting happens on the data, never inside rendered HTML.  A tool call is
+    the smallest thing that can move to the next part without cutting a header
+    away from its body, so tool stacks are first expanded to one message per
+    call.  A call whose own result still does not fit gets that result divided
+    across parts (see ``_divide_piece``).
+    """
+    # A turn's own text can be over the budget on its own: moving tool calls
+    # to later parts would not help, so the text is divided first.
+    body = str(msg.get("content") or "")
+    if body and _encoded_len(
+        _turn_bubble_html(msg, [], live_blocks=live_blocks, latest=latest)
+    ) > budget:
+        return _divide_turn(msg, budget, live_blocks=live_blocks, latest=latest)
+
+    pieces: list[dict[str, Any]] = []
+    for m in lead:
+        items = m.get("items") if str(m.get("kind")) == "tool_stack" else None
+        if isinstance(items, list) and len(items) > 1:
+            for item in items:
+                if isinstance(item, dict):
+                    pieces.append({**m, "items": [item]})
+        else:
+            pieces.append(m)
+
+    def item_count(msgs: list[dict[str, Any]]) -> int:
+        return sum(
+            len(m.get("items") or [])
+            for m in msgs
+            if str(m.get("kind")) == "tool_stack"
+        )
+
+    total_items = item_count(pieces)
+    done_items = 0
+    pending = pieces
+    parts: list[str] = []
+    first = True
+
+    while True:
+        take = len(pending)
+        html = ""
+        while True:
+            chunk = pending[:take]
+            if first:
+                html = _turn_bubble_html(
+                    msg, chunk, live_blocks=live_blocks, latest=latest
+                )
+            else:
+                shown = done_items + item_count(chunk)
+                title = "Agent work \u2014 continued"
+                if total_items:
+                    title += (
+                        f" ({done_items + 1}\u2013{shown}"
+                        f" of {total_items} tool calls)"
+                    )
+                html = _render_raw_activity_bubble(
+                    chunk, title=title, live_blocks=live_blocks
+                )
+            if _encoded_len(html) <= budget:
+                break
+            if take > 1:
+                take -= 1
+                continue
+            divided = _divide_piece(chunk[0], budget)
+            if divided is None:
+                # Nothing left to cut: a header and a label, and the part is
+                # as small as this bubble can be made.
+                break
+            pending = divided + list(pending[1:])
+
+        parts.append(html)
+        if take >= len(pending):
+            return parts
+        done_items += item_count(pending[:take])
+        pending = pending[take:]
+        first = False
+
+
+def _divide_turn(
+    msg: dict[str, Any],
+    budget: int,
+    *,
+    live_blocks: frozenset[tuple[int, int]] = frozenset(),
+    latest: bool = False,
+) -> list[str]:
+    """Divide a turn's own text across parts that fit *budget*.
+
+    Only a bubble whose text alone passes the budget gets here.  The parts read
+    as the same reply continuing, and the meta line says which part it is.
+    """
+    body = str(msg.get("content") or "")
+    whole = _encoded_len(_turn_bubble_html(msg, [], live_blocks=live_blocks))
+    count = max(2, -(-whole // max(1, budget)))
+    step = len(body) // count + 1
+    slices = [body[i:i + step] for i in range(0, len(body), step)]
+
+    parts: list[str] = []
+    for index, text in enumerate(slices):
+        last = index == len(slices) - 1
+        copy = dict(msg)
+        copy["content"] = text
+        meta = str(msg.get("meta") or "")
+        label = f"part {index + 1}/{len(slices)}"
+        copy["meta"] = f"{meta} \u00b7 {label}" if meta else label
+        if not last:
+            # The delta anchor identifies one element, and the stream appends to
+            # the tail: the last part is the one it belongs to.
+            copy.pop("msg_seq", None)
+            copy.pop("content_index", None)
+        parts.append(
+            _turn_bubble_html(copy, [], live_blocks=live_blocks, latest=latest and last)
+        )
+    return parts
+
+
+def _divide_piece(
+    piece: dict[str, Any], budget: int
+) -> list[dict[str, Any]] | None:
+    """Divide one tool stack's own body across parts that fit *budget*.
+
+    Only the item's result text can be cut; everything else in the card is a
+    header.  Returns None when there is nothing left to divide, which is how
+    the caller knows to keep the remainder as it is.
+    """
+    if str(piece.get("kind")) == "thinking":
+        text = str(piece.get("text") or "")
+        if len(text) < 2:
+            return None
+        whole = _encoded_len(_render_raw_activity_bubble([piece]))
+        count = max(2, -(-whole // max(1, budget)))
+        step = len(text) // count + 1
+        divided = []
+        for index, part in enumerate(
+            text[i:i + step] for i in range(0, len(text), step)
+        ):
+            divided.append({
+                **piece,
+                "text": f"part {index + 1}/{count} \u00b7 {part}",
+            })
+        return divided
+
+    items = [x for x in (piece.get("items") or []) if isinstance(x, dict)]
+    if len(items) != 1:
+        return None
+    item = items[0]
+    result = item.get("result")
+    if isinstance(result, (dict, list)):
+        # shortcut: a structured result is flattened to text before dividing,
+        # losing indent=2. Only reachable for a single result over the budget.
+        try:
+            result = json.dumps(result, indent=2)
+        except Exception:
+            result = str(result)
+    if not isinstance(result, str) or len(result) < 2:
+        return None
+
+    # The body is the result; size the parts from the bubble that holds it, so
+    # the split follows the same measurement as the budget it must satisfy.
+    whole = _render_raw_activity_bubble([{**piece, "items": [item]}])
+    total = _encoded_len(whole)
+    count = max(2, -(-total // max(1, budget)))
+    count = min(count, len(result))
+    step = len(result) // count + 1
+    slices = [result[i:i + step] for i in range(0, len(result), step)]
+
+    divided: list[dict[str, Any]] = []
+    for index, text in enumerate(slices):
+        copy_item = {**item, "result": text}
+        if len(slices) > 1:
+            copy_item["_part"] = (index + 1, len(slices))
+        divided.append({**piece, "items": [copy_item]})
+    return divided
+
+
+def messages_to_html(
+    messages: list[dict[str, Any]],
+    live_blocks: frozenset[tuple[int, int]] = frozenset(),
+    page_start: int = 0,
+    page_end: int | None = None,
+    show_thinking: bool = True,
+    show_tools: bool = True,
+    live: bool = False,
+    budget: int | None = None,
+) -> str:
+    """Render a slice of messages to inner HTML (no wrapper).
+
+    Non-turn messages (thinking, tool_stack) between turns are rendered into
+    the icon strip of the turn that follows them.  Pure function — no side
+    effects.  When *show_thinking* or *show_tools* is False, those message
+    kinds are omitted from the output.
+
+    ``live`` says the agent is still mid-turn, so any trailing work with no
+    turn yet to attach to keeps its newest thinking block and newest tool call
+    expanded.  ``budget`` is passed to ``message_units``.
+    """
+    units = message_units(
+        messages,
+        start=page_start,
+        end=page_end,
+        live_blocks=live_blocks,
+        show_thinking=show_thinking,
+        show_tools=show_tools,
+        live=live,
+        budget=budget,
+    )
 
     # The transcript is a column-reverse flex container, so the newest row has
     # to come first in the document in order to render last on screen.  Only
     # the rows are reversed; what is inside each one keeps its own order.
-    return "\n".join(reversed(parts))
+    return "\n".join(html for _key, html in reversed(units))
 
 
 
@@ -1644,8 +1884,9 @@ def _build_html_document(
 class ChatRenderer(QWidget):
     """Chat bubble renderer using QWebEngineView.
 
-    Messages are divided into pages of *page_size* user messages each.
-    Up to *pages_displayed* pages are rendered at once.
+    One page is on screen at a time, and a page is whatever fits the byte
+    budget: messages are rendered into bubbles, and the bubbles are packed into
+    pages by their encoded size (see ``_layout``).
     """
 
     _SETTINGS_KEY = "llm-thalamus"
@@ -1670,13 +1911,31 @@ class ChatRenderer(QWidget):
         self._messages: list[dict[str, Any]] = []
         self._theme: dict[str, str] | None = None
 
-        # ── Pagination ───────────────────────────────────────────
+        # ── Paging ───────────────────────────────────────────────
+        # One page is on screen at a time, and the budget decides where pages
+        # end: a page is whatever fits, never a fixed number of messages.
         s = QSettings(self._SETTINGS_ORG, self._SETTINGS_KEY)
-        self._page_size: int = _settings_int(s, "renderer/page_size", 10)
-        self._pages_displayed: int = _settings_int(s, "renderer/pages_displayed", 2)
+        self._page_bytes: int = _settings_int(
+            s, "renderer/page_bytes", _DEFAULT_PAGE_BYTES
+        )
         self._show_thinking: bool = _settings_int(s, "display/show_thinking", 1) == 1
         self._show_tools: bool = _settings_int(s, "display/show_tools", 1) == 1
-        self._display_end_page: int = 0
+        # The document wrapper (CSS, scripts, the nav bar) is charged to the
+        # same budget, so it is measured once rather than assumed.
+        self._doc_overhead: int = _encoded_len(
+            _build_html_document("", page_controls=_page_controls_html(0, 1))
+        )
+        # Bubbles, oldest first: (last message it covers, HTML, encoded bytes,
+        # whether it starts a human turn).  Cached so a live turn re-renders
+        # only the tail; ``_units_valid_to`` is where the cache stops being
+        # trustworthy.
+        self._units: list[tuple[int, str, int, bool]] = []
+        self._units_valid_to: int = 0
+        self._page_index: int = 0
+        # A bubble that could not be divided below the budget (structured tool
+        # details have no dividing line); warned about once, on stderr.
+        self._oversized: bool = False
+        self._oversized_warned: bool = False
 
         # Load saved zoom.
         saved = s.value("chat/zoom")
@@ -1721,19 +1980,12 @@ class ChatRenderer(QWidget):
 
     # ── Configuration ─────────────────────────────────────────────
 
-    def configure(
-        self,
-        page_size: int | None = None,
-        pages_displayed: int | None = None,
-    ) -> None:
-        """Update pagination settings and persist to QSettings."""
+    def configure(self, page_bytes: int | None = None) -> None:
+        """Update the page budget and persist it to QSettings."""
         s = QSettings(self._SETTINGS_ORG, self._SETTINGS_KEY)
-        if page_size is not None and page_size > 0:
-            self._page_size = page_size
-            s.setValue("renderer/page_size", page_size)
-        if pages_displayed is not None and pages_displayed > 0:
-            self._pages_displayed = pages_displayed
-            s.setValue("renderer/pages_displayed", pages_displayed)
+        if page_bytes is not None and page_bytes > 0:
+            self._page_bytes = min(int(page_bytes), _MAX_PAGE_BYTES)
+            s.setValue("renderer/page_bytes", self._page_bytes)
         s.sync()
         self._render()
 
@@ -1747,6 +1999,9 @@ class ChatRenderer(QWidget):
         """
         if live != self._turn_live:
             self._turn_live = live
+            # Liveness only changes how the trailing work bubble renders (its
+            # newest card stays open), so nothing else has to be rebuilt.
+            self._invalidate_tail()
             self._request_render()
 
     def _live(self) -> bool:
@@ -1758,6 +2013,7 @@ class ChatRenderer(QWidget):
         s = QSettings(self._SETTINGS_ORG, self._SETTINGS_KEY)
         s.setValue("display/show_thinking", 1 if val else 0)
         s.sync()
+        self._forget_units()
         self._render()
 
     def set_show_tools(self, val: bool) -> None:
@@ -1765,6 +2021,7 @@ class ChatRenderer(QWidget):
         s = QSettings(self._SETTINGS_ORG, self._SETTINGS_KEY)
         s.setValue("display/show_tools", 1 if val else 0)
         s.sync()
+        self._forget_units()
         self._render()
 
     def set_theme(self, theme: dict[str, str] | None) -> None:
@@ -1805,7 +2062,7 @@ class ChatRenderer(QWidget):
 
     def end_batch(self) -> None:
         self._batch_mode = False
-        self._display_end_page = self._current_page_index()
+        self._page_index = self._current_page_index()
         self._render()
 
     # ── Public data model API ─────────────────────────────────────
@@ -1819,6 +2076,7 @@ class ChatRenderer(QWidget):
             msg["meta"] = meta
 
         old_page = self._current_page_index()
+        self._invalidate_tail()
         self._messages.append(msg)
         new_page = self._current_page_index()
 
@@ -1836,7 +2094,7 @@ class ChatRenderer(QWidget):
             # advance needs a rebuild regardless.
             if new_page != old_page or len(html) > 50_000:
                 if new_page != old_page:
-                    self._display_end_page = new_page
+                    self._page_index = new_page
                 # The reader just sent this and means to see it, so forget
                 # where they had scrolled to before the page is replaced -
                 # otherwise the rebuild restores it and their own message is
@@ -1866,6 +2124,7 @@ class ChatRenderer(QWidget):
         msg: dict[str, Any] = {"kind": "activity", "content": text}
         if meta:
             msg["meta"] = meta
+        self._invalidate_tail()
         self._messages.append(msg)
         self._render()
 
@@ -1880,13 +2139,14 @@ class ChatRenderer(QWidget):
         assistant is still mid-message.
         """
         old_page = self._current_page_index()
+        self._invalidate_tail()
         self._messages.append(
             {"kind": "turn", "role": "human", "content": text}
         )
         new_page = self._current_page_index()
 
         if new_page != old_page:
-            self._display_end_page = new_page
+            self._page_index = new_page
             # The reader just sent this and means to see it, so forget where
             # they had scrolled to before the page is replaced.
             self._forget_reading_position(self._render)
@@ -1904,6 +2164,7 @@ class ChatRenderer(QWidget):
         Used for history replay and as the fallback when a message is
         reconciled.  Live thinking goes through :meth:`begin_block`.
         """
+        self._invalidate_tail()
         self._messages.append({
             "kind": "thinking",
             "text": text or "",
@@ -1919,7 +2180,7 @@ class ChatRenderer(QWidget):
         self, stack_id: str, event: dict[str, Any]
     ) -> None:
         """Create or update a tool stack (in-memory only)."""
-        stack = self._ensure_tool_stack(stack_id)
+        at, stack = self._ensure_tool_stack(stack_id)
         event_type = str(event.get("event_type") or "")
         tool_call_id = str(event.get("tool_call_id") or "")
         need_render = False
@@ -1995,6 +2256,7 @@ class ChatRenderer(QWidget):
             need_render = True
 
         if need_render:
+            self._invalidate_units(at)
             self._request_render()
 
     # ── Streaming block API (identity-based) ──────────────────────
@@ -2030,6 +2292,7 @@ class ChatRenderer(QWidget):
             )
             return
 
+        self._invalidate_tail()
         self._messages.append(msg)
         self._streaming_blocks[(msg_seq, index)] = msg
 
@@ -2061,6 +2324,7 @@ class ChatRenderer(QWidget):
             return
         key = "content" if kind == "reply" else "text"
         msg[key] = msg.get(key, "") + text
+        self._invalidate_units_at_msg(msg)
         if self._page_loaded:
             self._append_block_delta_js(msg_seq, index, text)
 
@@ -2088,6 +2352,7 @@ class ChatRenderer(QWidget):
             if isinstance(payload, str):
                 msg["text"] = payload
             msg["expanded"] = False
+        self._invalidate_units_at_msg(msg)
         self._request_render()
 
     def settle_message(self, msg_seq: int, message: object) -> None:
@@ -2137,8 +2402,10 @@ class ChatRenderer(QWidget):
                 else:
                     msg["text"] = content
                     msg["expanded"] = False
+                self._invalidate_units_at_msg(msg)
                 return
         if kind == "reply":
+            self._invalidate_tail()
             self._messages.append({
                 "kind": "turn", "role": "you", "content": content,
                 "msg_seq": msg_seq, "content_index": index,
@@ -2150,7 +2417,8 @@ class ChatRenderer(QWidget):
 
     def clear(self) -> None:
         self._messages.clear()
-        self._display_end_page = 0
+        self._forget_units()
+        self._page_index = 0
         self._streaming_blocks.clear()
         self._built_block_chars.clear()
         self._render()
@@ -2170,79 +2438,157 @@ class ChatRenderer(QWidget):
         self._render_pending = False
         self._render()
 
-    # ── Pagination helpers ────────────────────────────────────────
+    # ── Page layout ───────────────────────────────────────────────
+    #
+    # A page is whatever fits the budget, not a fixed count of messages.  The
+    # units are built and cached, a change forgets the tail from the bubble it
+    # touches, and the pages are packed from the resulting sizes.  Packing runs
+    # from the oldest message forward, so a change at the tail cannot move the
+    # pages before it.
 
-    def _user_message_indices(self) -> list[int]:
-        return [
-            i
-            for i, m in enumerate(self._messages)
-            if isinstance(m, dict)
-            and m.get("kind") == "turn"
-            and m.get("role") == "human"
-        ]
+    def _content_budget(self) -> int:
+        """Bytes a page's bubbles may take: the budget less the wrapper."""
+        return max(4096, self._page_bytes - self._doc_overhead)
+
+    def _forget_units(self) -> None:
+        self._units.clear()
+        self._units_valid_to = 0
+
+    def _invalidate_units_at_msg(self, msg: dict[str, Any]) -> None:
+        """Forget the bubbles from the one that contains *msg* onwards."""
+        for index, candidate in enumerate(self._messages):
+            if candidate is msg:
+                self._invalidate_units(index)
+                return
+
+    def _invalidate_units(self, at: int) -> None:
+        """Forget every cached bubble from message *at* onwards.
+
+        Bubbles are keyed by the last message they cover, so this drops the
+        bubble that contains *at* as well as everything after it.  Rendering
+        resumes where the last surviving bubble ends.
+        """
+        while self._units and self._units[-1][0] >= at:
+            self._units.pop()
+        self._units_valid_to = (self._units[-1][0] + 1) if self._units else 0
+
+    def _invalidate_tail(self) -> None:
+        """Forget a trailing agent-work bubble, if the cache ends with one.
+
+        Work that has no turn after it yet is a bubble of its own; when its
+        turn arrives, that bubble has to be rebuilt as the turn's icon strip.
+        """
+        i = len(self._messages) - 1
+        last = i
+        while i >= 0:
+            kind = str(self._messages[i].get("kind") or "")
+            if kind not in _NON_TURN_KINDS and kind != "activity":
+                break
+            i -= 1
+        if i < last:
+            self._invalidate_units(i + 1)
+
+    def _build_units(self) -> list[tuple[int, str, int, bool]]:
+        """Render the messages into cached bubbles, oldest first."""
+        n = len(self._messages)
+        if self._units_valid_to >= n:
+            return self._units
+
+        fresh = message_units(
+            self._messages,
+            start=self._units_valid_to,
+            end=n,
+            live_blocks=frozenset(self._streaming_blocks),
+            show_thinking=self._show_thinking,
+            show_tools=self._show_tools,
+            live=self._live(),
+            budget=self._content_budget(),
+        )
+        previous = None
+        for key, html in fresh:
+            msg = self._messages[key]
+            # Only the first part of a divided bubble may claim the boundary:
+            # its continuations are not a place to start a page at.
+            is_human = (
+                key != previous
+                and str(msg.get("kind") or "") == "turn"
+                and str(msg.get("role") or "") == "human"
+            )
+            previous = key
+            size = _encoded_len(html)
+            if size > self._content_budget():
+                self._oversized = True
+            self._units.append((key, html, size, is_human))
+        self._units_valid_to = n
+        return self._units
+
+    def _layout(self) -> list[list[int]]:
+        """Pack the cached bubbles into pages, as unit index lists.
+
+        When the budget runs out, the page ends before the last human turn it
+        contains — so the next page starts with your message rather than with
+        the reply it was waiting on — unless that turn is the page's first, in
+        which case it ends wherever the budget ran out.  Packing is over cached integers, so this is cheap
+        enough to redo on every render.
+        """
+        units = self._build_units()
+        budget = self._content_budget()
+
+        pages: list[list[int]] = []
+        current: list[int] = []
+        used = 0
+        last_human = -1
+
+        for index, (_key, _html, size, is_human) in enumerate(units):
+            if current and used + size > budget:
+                cut = last_human if last_human > 0 else len(current)
+                pages.append(current[:cut])
+                current = current[cut:]
+                used = sum(units[j][2] for j in current)
+                last_human = -1
+                for position, j in enumerate(current):
+                    if units[j][3]:
+                        last_human = position
+            current.append(index)
+            used += size
+            if is_human:
+                last_human = len(current) - 1
+
+        if current or not pages:
+            pages.append(current)
+        return pages
 
     def _current_page_index(self) -> int:
-        user_idx = self._user_message_indices()
-        if not user_idx:
-            return 0
-        return (len(user_idx) - 1) // self._page_size
+        """The page the newest message is on."""
+        return len(self._layout()) - 1
 
     def _total_pages(self) -> int:
-        user_idx = self._user_message_indices()
-        if not user_idx:
-            return 1
-        return max(1, (len(user_idx) + self._page_size - 1) // self._page_size)
-
-    def _page_message_range(self, page_index: int) -> tuple[int, int] | None:
-        user_idx = self._user_message_indices()
-        total = len(user_idx)
-        if total == 0:
-            if page_index == 0:
-                return (0, 0)
-            return None
-
-        start_user = page_index * self._page_size
-        if start_user >= total:
-            return None
-
-        end_user = min(start_user + self._page_size, total)
-        start = user_idx[start_user]
-        if end_user < total:
-            end = user_idx[end_user]
-        else:
-            end = len(self._messages)
-
-        return (start, end)
-
-    def _visible_page_indices(self) -> list[int]:
-        total = self._total_pages()
-        start = max(0, self._display_end_page - self._pages_displayed + 1)
-        end = min(total, self._display_end_page + 1)
-        return list(range(start, end))
+        return len(self._layout())
 
     # ── Tool stack management (data model only) ───────────────────
 
-    def _find_tool_stack(self, stack_id: str) -> dict[str, Any] | None:
-        for msg in self._messages:
+    def _find_tool_stack(self, stack_id: str) -> tuple[int, dict[str, Any]] | None:
+        for index, msg in enumerate(self._messages):
             if (
                 isinstance(msg, dict)
                 and str(msg.get("kind") or "") == "tool_stack"
                 and str(msg.get("stack_id") or "") == stack_id
             ):
-                return msg
+                return index, msg
         return None
 
-    def _ensure_tool_stack(self, stack_id: str) -> dict[str, Any]:
-        stack = self._find_tool_stack(stack_id)
-        if stack is None:
-            stack = {
-                "kind": "tool_stack",
-                "stack_id": stack_id,
-                "expanded": False,
-                "items": [],
-            }
-            self._messages.append(stack)
-        return stack
+    def _ensure_tool_stack(self, stack_id: str) -> tuple[int, dict[str, Any]]:
+        found = self._find_tool_stack(stack_id)
+        if found is not None:
+            return found
+        stack = {
+            "kind": "tool_stack",
+            "stack_id": stack_id,
+            "expanded": False,
+            "items": [],
+        }
+        self._messages.append(stack)
+        return len(self._messages) - 1, stack
 
     def _ensure_tool_stack_item(
         self,
@@ -2282,7 +2628,7 @@ class ChatRenderer(QWidget):
     def _on_navigate_page(self, page_index: int) -> None:
         total = self._total_pages()
         if 0 <= page_index < total:
-            self._display_end_page = page_index
+            self._page_index = page_index
             self._render()
 
     # ── Copy handler ─────────────────────────────────────────────
@@ -2296,23 +2642,6 @@ class ChatRenderer(QWidget):
         if self._batch_mode:
             return
 
-        # Window state is decided here, before any load is started: a queued
-        # render must not leave the page indicators behind the messages.
-        #
-        # Follow the newest page while the turn runs: the live turn has to be
-        # in the window, and a running tool has no streaming block for this to
-        # notice it by.
-        if self._live():
-            self._display_end_page = self._current_page_index()
-
-        # The page count can shrink under the window — a page-size change, or a
-        # cleared transcript.  An end page past the last page leaves the
-        # visible range empty, which renders a document with no messages and no
-        # controls; clamp it to the last page that exists.
-        self._display_end_page = max(
-            0, min(self._display_end_page, self._total_pages() - 1)
-        )
-
         # One load at a time.  setHtml on a page that is still loading replaces
         # the pending load without finishing it, so a burst of renders during a
         # fast tool stream can leave the view showing an older document for as
@@ -2322,6 +2651,14 @@ class ChatRenderer(QWidget):
         if self._loading:
             self._render_again = True
             return
+
+        # Follow the newest page while a turn runs: the live turn has to be in
+        # the page on screen, and a running tool has no streaming block for
+        # this to notice it by.
+        pages = self._layout()
+        if self._live():
+            self._page_index = len(pages) - 1
+        self._page_index = max(0, min(self._page_index, len(pages) - 1))
 
         self._page_loaded = False
         self._loading = True
@@ -2333,51 +2670,25 @@ class ChatRenderer(QWidget):
             for key, block in self._streaming_blocks.items()
         }
 
-        visible_pages = self._visible_page_indices()
-        total_pages = self._total_pages()
-
-        # Build page HTML slices.
-        page_htmls: list[str] = []
-        for pi in visible_pages:
-            prange = self._page_message_range(pi)
-            if prange is None:
-                continue
-            s, e = prange
-            page_htmls.append(
-                messages_to_html(
-                    self._messages,
-                    live_blocks=frozenset(self._streaming_blocks),
-                    page_start=s,
-                    page_end=e,
-                    show_thinking=self._show_thinking,
-                    show_tools=self._show_tools,
-                    live=self._live(),
-                )
-            )
-
-        # Page boundaries stay in flow; the controls do not.  An in-flow nav
-        # moves every time a bubble is drawn above it, so it is rendered once
-        # and floated instead.
-        all_parts: list[str] = []
-        page_controls = ""
-        if visible_pages:
-            page_controls = _page_controls_html(
-                visible_pages[0], visible_pages[-1], total_pages
-            )
-            divider = _page_divider_html()
-            # Newest page first: the container is column-reverse, so the first
-            # thing in the document is the bottom of the transcript.
-            for idx, ph in enumerate(reversed(page_htmls)):
-                all_parts.append(ph)
-                if idx < len(page_htmls) - 1:
-                    all_parts.append(divider)
-
-        messages_html = "\n".join(all_parts)
+        # Newest bubble first: the container is column-reverse, so the first
+        # thing in the document is the bottom of the transcript.
+        messages_html = "\n".join(
+            self._units[unit][1] for unit in reversed(pages[self._page_index])
+        )
         html = _build_html_document(
             messages_html,
             theme=self._theme,
-            page_controls=page_controls,
+            page_controls=_page_controls_html(self._page_index, len(pages)),
         )
+        if self._oversized and not self._oversized_warned:
+            # Nothing was dropped to get here; this is the one case splitting
+            # cannot reach, so it must not fail silently.
+            self._oversized_warned = True
+            print(
+                "[chat_renderer] a bubble is larger than the page budget and "
+                "could not be divided; its page may not display",
+                file=sys.stderr,
+            )
         try:
             self._view.setHtml(html, QUrl("file:///"))
         except RuntimeError:

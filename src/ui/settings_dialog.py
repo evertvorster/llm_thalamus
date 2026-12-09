@@ -235,14 +235,13 @@ class SettingsDialog(QDialog):
         dl.addLayout(r)
 
         dl.addSpacing(8)
+        # One page is on screen at a time; this is how much it may hold.  A
+        # page ends wherever the budget runs out, so this - not a message
+        # count - decides how much of the transcript one screen shows.
         pg_l, self._pg_spin = _sr(
-            "Messages per page:", self._chat._page_size, 1, 100,
+            "Page size (KB):", self._chat._page_bytes // 1024, 64, 1536,
         )
         dl.addLayout(pg_l)
-        pd_l, self._pd_spin = _sr(
-            "Pages displayed:", self._chat._pages_displayed, 1, 10,
-        )
-        dl.addLayout(pd_l)
 
         dl.addStretch()
         self._tabs.addTab(disp, "Display")
@@ -1247,10 +1246,7 @@ class SettingsDialog(QDialog):
         """Apply all settings and emit restart_requested if needed."""
 
         # Display tab
-        self._chat.configure(
-            page_size=self._pg_spin.value(),
-            pages_displayed=self._pd_spin.value(),
-        )
+        self._chat.configure(page_bytes=self._pg_spin.value() * 1024)
         # Keep the choice, resolve only what is drawn.  Storing the resolved
         # name threw "system" away, which also made _on_system_theme_changed a
         # no-op: it re-applies only while the file still says "system".

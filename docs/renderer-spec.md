@@ -295,46 +295,89 @@ A turn with work but no prose — aborted, or pure tool use — gets a bubble
 containing only its icons.  It is styled (`.icons-only`, a faint dashed outline)
 so that reads as deliberate rather than as a bubble that failed to render.
 
-### 3. Pagination
+### 3. Paging
 
 #### 3.1 Why
 
-Rendering 1,000+ messages through QWebEngine's `setHtml()` causes multi-second
-pauses because the browser must load KaTeX (~900KB), highlight.js (~200KB), and
-construct a massive DOM.  The Python-side HTML generation is fast (~17ms for
-500 messages).  The bottleneck is entirely in the browser.
+One page is on screen at a time.  That is not a reading preference: it is the
+document Qt is asked to display.  `QWebEngineView.setHtml()` navigates to a
+`data:text/html;charset=UTF-8,` URL built from percent-encoded HTML, and
+Chromium refuses a URL past 2 MB — measured on this renderer: a 2,081,519
+character document renders nothing, 1,981,519 renders.  Since HTML does not
+percent-encode cheaply (spaces and markup cost three characters each; a real
+page measured 926,434 characters to 1,398,187), the budget is on **encoded
+bytes**, not characters.
+
+Two pages rendered together share that one document, so they share the budget:
+two individually displayable pages measured 1,855,689 + 1,141,706 encoded bytes
+and together rendered nothing at all.  Hence one page per document — the count
+of pages on screen is not a setting, and the page size is.
+
+There is a second, older reason for paging: 1,000+ messages in one document
+means multi-second pauses while the browser loads KaTeX (~900KB), highlight.js
+(~200KB) and builds a massive DOM.
 
 #### 3.2 Page boundaries
 
-Pages cut **just before a user message**.  Tool calls, thinking blocks, and
-assistant responses stay on the same page as their triggering user message.  A
-page holds N user messages (configurable, default 10) plus everything that
-follows each of them, so a turn is never split across pages.
+A page is **whatever fits the budget**.  Its size is a setting ("Page size",
+64–1536 KB, default 1536 KB); the budget charged against it includes the
+document wrapper (CSS, scripts, nav), measured once at construction (~35KB
+encoded).
 
-#### 3.3 Visible window
+Content is rendered into **units** — one bubble each, which is a turn plus the
+agent work that attaches to it as its icon strip — and the cached unit sizes
+are packed greedily into pages, oldest first.  When the budget runs out the
+page ends **before the last human turn on it**, so the next page starts with
+your message rather than with the reply it was waiting on.  If that turn is the
+page's first, the page simply ends where the budget ran out.
 
-Up to N pages are rendered at once (configurable, default 2), ending at the
-**displayed end page**.  There is no scroll-triggered loading: the window moves
-when the navigation controls are used, and while a turn is live the end page
-follows the newest user message so the live turn is always rendered.  "Live"
-is the turn boundary, not just open blocks — a running tool has no streaming
-block (see §2).
+A page is addressed by **message index**, never by a message count, so the
+number of pages depends on the transcript's content and can change as it grows.
+
+#### 3.3 The page on screen
+
+There is no scroll-triggered loading: the page moves when the navigation
+controls are used, and while a turn is live it follows the newest page so the
+live turn is always rendered.  "Live" is the turn boundary, not just open
+blocks — a running tool has no streaming block (see §2).
 
 A **steered message is a user turn like any other**: appending it to the DOM
 instead of rebuilding is only safe while it stays on the page already being
-shown.  If it opens a new page the window moves with it, or the new page is
-never rendered and the transcript quietly stops advancing mid-turn.
+shown.  If it opens a new page the page moves with it, or the new page is never
+rendered and the transcript quietly stops advancing mid-turn.
 
-#### 3.4 Page boundaries and controls
+Two failure modes follow from the budget, and both are closed:
 
-Two separate things, deliberately:
+- **A page count shrinking under the page on screen** (a larger budget, a
+  cleared transcript) used to leave the range empty: no bubbles, no controls,
+  and only a new user turn moved it back.  The page index is now clamped to the
+  pages that exist, on every render.
+- **A document over the wall** used to fail silently: `loadFinished(false)` was
+  ignored, the previous document stayed on screen, and every later render of
+  that page failed the same way.  Now nothing over the budget is ever built —
+  and if a load fails anyway it is reported on stderr (see §3.6).
 
-- A **bare dashed rule** (`.page-divider`) sits *in flow* between rendered page
-  slices, marking a genuine boundary.  It carries no controls.
-- The **navigation controls** float in a fixed bar outside the chat container:
+#### 3.4 A bubble too big for a page
+
+Packing cannot split below one bubble, and a single turn can hold more tool
+output than a page.  Such a bubble is **divided across pages**, never
+truncated:
+
+- Tool stacks are expanded to one call per piece first, so a call moves to the
+  next page with its header, and the continuation is titled
+  `Agent work — continued (41–80 of 120 tool calls)`.
+- A single call whose own result still exceeds the budget has that result
+  divided across parts, each labelled `Read: foo.rs · part 2/3`.
+
+Splitting happens on the data, never inside rendered HTML, and the invariant to
+keep is that the parts' bodies concatenated are exactly what went in.
+
+#### 3.5 Controls
+
+The navigation controls float in a fixed bar outside the chat container:
 
 ```
-◀ Prev    Pages 2–3 / 12    Next ▶    [Go]    ⤓ Bottom
+◀ Prev    Page 3 / 12    Next ▶    [Go]    ⤓ Bottom
 ```
 
 Because the controls are out of the flow, drawing new bubbles cannot move them.
@@ -345,6 +388,16 @@ stray bar at the top and bottom of the transcript.
 Prev and Next use `visibility: hidden` when unavailable rather than being
 omitted, so the bar does not jump as pages change.  `Go` jumps to a page number
 on Enter.  `⤓ Bottom` returns to the newest message (see §12).
+
+#### 3.6 Renders are serialised
+
+`setHtml()` on a page that is still loading replaces the pending load without
+finishing it.  A render per tool update therefore starved the view: measured at
+~46 updates a second, 236 renders were requested and **0** documents loaded in
+six seconds — the transcript stood still for as long as the tool ran.  A render
+requested while a load is in flight now waits, and the load callback starts it,
+so the document advances as fast as the browser can parse it (286 of 372
+requests completed in the same six seconds once fixed).
 
 #### 3.5 Toggle state is ephemeral
 
@@ -523,12 +576,14 @@ in a `requestAnimationFrame` after DOM initialization completes.
 
 ### 14. Configuration
 
-Two pagination settings, adjustable at runtime:
+One paging setting, adjustable at runtime:
 
 | Setting | Default | Range | Description |
 |---------|---------|-------|-------------|
-| Messages per page | 10 | 1–100 | Number of user messages per page |
-| Pages displayed | 2 | 1–10 | Number of pages rendered at once |
+| Page size (KB) | 1536 | 64–1536 | Encoded bytes one page may take, document wrapper included |
+
+The ceiling is the 1536 KB budget that keeps a page well inside the 2 MB wall;
+the parse cost of a page is what bounds it in practice, not a message count.
 
 Auto-collapse was removed.  Items collapse by default and the live tail stays
 open (§2), which needs no thresholds.
@@ -555,7 +610,7 @@ The renderer exposes these operations to the main window:
 - `upsert_tool_event(...)` — create or update a tool stack and its items
 
 **Configuration:**
-- `configure(page_size, pages_displayed)` — update pagination
+- `configure(page_bytes)` — set the page budget (clamped to the ceiling)
 - `set_show_thinking(bool)` / `set_show_tools(bool)`
 - `set_theme(dict)` — set color theme
 - `set_zoom(factor)` — or Ctrl+scroll
