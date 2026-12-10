@@ -90,47 +90,20 @@ def _fence_closed(line: str, char: str, length: int) -> bool:
     )
 
 
-def _split_out_code_fences(markdown: str) -> list[tuple[str | None, str]]:
-    """Split markdown into ``(language, code)`` for fenced blocks and
-    ``(None, text)`` for prose.
-
-    Taking the fences out by hand is what gives them the code block wrapper
-    with its copy button and highlighting; markdown-it alone would render them
-    as a bare ``<pre><code>``.
-    """
-    pieces: list[tuple[str | None, str]] = []
-    prose: list[str] = []
-    lines = markdown.splitlines(keepends=True)
-    i = 0
-    while i < len(lines):
-        opened = _fence_open(lines[i])
-        if opened is None:
-            prose.append(lines[i])
-            i += 1
-            continue
-        char, length, lang = opened
-        close = i + 1
-        while close < len(lines) and not _fence_closed(lines[close], char, length):
-            close += 1
-        if close >= len(lines):
-            # An unclosed fence is not a fence; markdown-it decides what it is.
-            prose.append(lines[i])
-            i += 1
-            continue
-        if prose:
-            pieces.append((None, "".join(prose)))
-            prose = []
-        pieces.append((lang, "".join(lines[i + 1 : close])))
-        i = close + 1
-    if prose:
-        pieces.append((None, "".join(prose)))
-    return pieces
-
-
 # Markdown has no audio syntax, so an audio reference is carried through the
 # parser as a token and swapped for the player afterwards.  Emitting the tag in
 # the source does not work: the parser escapes raw HTML (see _MD below).
 _AUDIO_TOKEN = "\x02THALAMUS-AUDIO-{}\x02"
+
+
+def _is_escaped(text: str, index: int) -> bool:
+    """An odd number of backslashes immediately before *index* escapes it."""
+    backslashes = 0
+    i = index - 1
+    while i >= 0 and text[i] == "\\":
+        backslashes += 1
+        i -= 1
+    return backslashes % 2 == 1
 
 
 def _matching_backtick_run(text: str, start: int, length: int) -> int | None:
@@ -144,7 +117,7 @@ def _matching_backtick_run(text: str, start: int, length: int) -> int | None:
         run = 1
         while i + run < size and text[i + run] == "`":
             run += 1
-        if run == length:
+        if run == length and not _is_escaped(text, i):
             return i
         i += run
     return None
@@ -155,7 +128,8 @@ def _next_code_span(text: str, start: int) -> tuple[int, int] | None:
 
     A span opens with a run of backticks and closes with a run of the **same**
     length, which is what lets it hold shorter runs: ``` ``a ` b`` ``` shows one
-    backtick literally.  A run with no such closer is ordinary text.
+    backtick literally.  A run with no such closer, or one escaped with a
+    backslash, is ordinary text.
     """
     i = start
     size = len(text)
@@ -166,7 +140,9 @@ def _next_code_span(text: str, start: int) -> tuple[int, int] | None:
         run = 1
         while i + run < size and text[i + run] == "`":
             run += 1
-        closer = _matching_backtick_run(text, i + run, run)
+        closer = None if _is_escaped(text, i) else _matching_backtick_run(
+            text, i + run, run
+        )
         if closer is None:
             i += run
             continue
@@ -314,25 +290,25 @@ def format_content_to_html(content: str) -> str:
     audio_players: list[str] = []
     content = _render_file_references(content, audio_players)
 
-    out: list[str] = []
-    for lang, seg in _split_out_code_fences(content):
-        if lang is None:
-            out.append(_md.render(seg))
-            continue
-        lang_class = f" language-{lang}" if lang else ""
-        # The closing fence's own newline is not part of the code; a blank line
-        # inside the fence is.
-        code = seg.removesuffix("\n")
-        out.append(
-            f'<pre class="code-block"><code class="{lang_class}">'
-            f"{escape(code)}"
-            f"</code></pre>"
-        )
-
-    html = "".join(out)
+    # markdown-it renders the fences itself, wherever they sit — top level,
+    # inside a list item, inside a quote — so the wrapper class is added to its
+    # output rather than the fences being cut out and re-rendered here.
+    html = _add_code_block_class(_md.render(content))
     for index, player in enumerate(audio_players):
         html = html.replace(_AUDIO_TOKEN.format(index), player)
     return _linkify_images(html)
+
+
+_CODE_BLOCK = re.compile(r"<pre><code(?=\s|>)")
+
+
+def _add_code_block_class(html: str) -> str:
+    """Give every rendered code block the class the styling and Copy button key
+    on.  It has to be done here rather than by re-rendering fences, so that a
+    fence inside a list or a quote gets the same box and buttons as one at the
+    top level.
+    """
+    return _CODE_BLOCK.sub('<pre class="code-block"><code', html)
 
 
 def _safe_paragraph_boundary(text: str, start: int = 0) -> int:
@@ -373,7 +349,10 @@ def _safe_paragraph_boundary(text: str, start: int = 0) -> int:
                 following = next(
                     (x for x in lines[position + 1:] if x.strip()), ""
                 )
-                if not following.startswith("    "):
+                # Any indented next line may belong to what came before (a
+                # list item's next paragraph, an indented code block), so it is
+                # not a place to end the formatted part.
+                if not following.startswith((" ", "\t")):
                     last = offset
         offset += len(line)
     return last
@@ -955,12 +934,14 @@ function _blockParts(el) {
     var rich = el.querySelector(':scope > .blk-rich');
     var tail = el.querySelector(':scope > .blk-tail');
     if (!rich || !tail) {
-        el.textContent = "";
-        el.insertAdjacentHTML('afterbegin',
-            '<div class="blk-rich"></div>' +
-            '<div class="blk-tail" style="white-space: pre-wrap;"></div>');
+        /* Text already in the element moves into the tail rather than being
+           dropped: this is the one place where losing text would be invisible. */
+        var existing = el.textContent;
+        el.innerHTML = '<div class="blk-rich"></div>' +
+            '<div class="blk-tail" style="white-space: pre-wrap;"></div>';
         rich = el.querySelector(':scope > .blk-rich');
         tail = el.querySelector(':scope > .blk-tail');
+        if (existing) tail.textContent = existing;
     }
     return [rich, tail];
 }
@@ -990,6 +971,18 @@ window.thalamusAppendRich = function(targetId, html, tailText) {
         parts[0].insertAdjacentHTML('beforeend', html);
         parts[1].textContent = tailText;
         _formatStreamedNodes(parts[0]);
+        return true;
+    } catch(e) { return false; }
+};
+
+/* The whole block as plain text: thinking is escaped, never markdown. */
+window.thalamusSetText = function(targetId, text) {
+    try {
+        var el = document.getElementById(targetId);
+        if (!el) return false;
+        var parts = _blockParts(el);
+        parts[0].textContent = "";
+        parts[1].textContent = text;
         return true;
     } catch(e) { return false; }
 };
@@ -3197,6 +3190,14 @@ class ChatRenderer(QWidget):
         else:
             self._append_block_delta_js(msg_seq, index, delta)
 
+    def _set_text_js(self, msg_seq: int, index: int, text: str) -> None:
+        """Set a live block's text as text, for the kinds markdown must not touch."""
+        self._view.page().runJavaScript(
+            "window.thalamusSetText("
+            + json.dumps(f"blk-{msg_seq}-{index}") + ","
+            + json.dumps(text) + ")"
+        )
+
     def _set_block_js(self, msg_seq: int, index: int, text: str) -> None:
         """Put a live reply's whole content into the page.
 
@@ -3267,7 +3268,12 @@ class ChatRenderer(QWidget):
         # with the document hidden each time and never a free frame to reveal
         # it.
         for (msg_seq, index), msg in self._streaming_blocks.items():
-            self._set_block_js(msg_seq, index, self._block_text(msg))
+            text = self._block_text(msg)
+            if str(msg.get("kind") or "") == "turn":
+                self._set_block_js(msg_seq, index, text)
+            else:
+                # Thinking is escaped plain text, never markdown.
+                self._set_text_js(msg_seq, index, text)
 
         self._sync_tool_cards()
         self._view.page().runJavaScript("enhanceCodeBlocks()")

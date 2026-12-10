@@ -160,13 +160,19 @@ for a turn with no reply — see §2 for where they appear.
 - Content is rendered through a **markdown pipeline**: fenced code blocks get
   syntax-highlighting placeholders; the rest goes through standard CommonMark
   with table support.
-- **Code is found by backtick runs, not by "three backticks anywhere."**  A
-  fence is three or more backticks or tildes starting a line, closed by a run
-  of the same character at least as long; an inline span opens with a run and
-  closes with a run of exactly that length.  That is what makes a backtick
-  showable: ```` ``a ` b`` ```` and ```` ````` ``` ``` ````.  It also matters
-  beyond looks — `[file: ...]` references are expanded only outside code, and
-  the scan that decides so is the same one that finds the fences.
+- **Code is found by backtick runs, not by "three backticks anywhere."**  An
+  inline span opens with a run and closes with a run of exactly that length, or
+  not at all (an escaped run, or one with no closer, is text).  That is what
+  makes a backtick showable: ```` ``a ` b`` ```` and ```` ````` ``` ``` ````.
+  It also matters beyond looks — `[file: ...]` references are expanded only
+  outside code, and the scan that decides so is the same run scanner.
+- **Fences are rendered by markdown-it, then given the wrapper class.**  A fence
+  is three or more backticks or tildes at line start, closed by a run of the
+  same character at least as long; `format_content_to_html` adds
+  `class="code-block"` to the `<pre><code>` markdown-it emits.  Doing it
+  that way rather than cutting fences out is what gives a fence **inside a list
+  item or a quote** the same box, highlighting and Copy button as one at the
+  top level — and it keeps the list structure that cutting them out broke.
 - An optional **meta label** (timestamp) appears above the bubble content in
   small gray text.
 - The **last assistant bubble** in the rendered view receives a visual highlight
@@ -505,8 +511,9 @@ whole bubble reflowing at the end of the turn.
 The cut has to fall where markdown and LaTeX treat the two halves as separate
 blocks, which is what `_safe_paragraph_boundary` finds: a blank line, outside a
 fenced code block, a `$$` block (open on `$$`, closed by a line ending in
-`$$`), a `\\begin{}`/`\\[` environment, and not in front of an indented code
-block, which may contain blank lines of its own.
+`$$`), a `\\begin{}`/`\\[` environment, and not in front of an **indented** line
+— an indented code block may hold blank lines of its own, and a list item's
+next paragraph is indented too (`- ` continues at two spaces, `1. ` at four).
 
 Formatting is applied to the new nodes only: `renderMathNodes`,
 `highlightCodeBlocks` and `enhanceCodeBlocks` take a root and skip what they

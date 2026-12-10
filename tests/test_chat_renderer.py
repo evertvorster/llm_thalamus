@@ -26,7 +26,6 @@ from ui.chat_renderer import (
     _bucket_count,
     _icon_strip_reserve,
     _page_controls_html,
-    _split_out_code_fences,
     _summary_from_args,
     _safe_paragraph_boundary,
     _streaming_block_html,
@@ -146,6 +145,11 @@ class TestRenderFileReferences:
         assert "[file: test.png]" in result
         assert "![test]" not in result
 
+    def test_an_escaped_backtick_protects_nothing(self):
+        """A backslash-escaped run is literal text, not a span."""
+        result = _render_file_references("\\`[file: /x.png]\\`")
+        assert "![x.png]" in result
+
     def test_protected_inside_a_longer_backtick_run(self):
         """A run of backticks is a span of its own length, not a fence."""
         result = _render_file_references("```[file: test.png]```")
@@ -162,7 +166,7 @@ class TestRenderFileReferences:
         assert "FILEREF" not in html
         assert "\x00" not in html
         assert "<code>c ``` d</code>" in html
-        assert "x ` y `` z</code>" in html
+        assert "x ` y `` z" in html
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -184,40 +188,26 @@ class TestBackticksInsideCode:
 
     def test_backticks_inside_a_fenced_block(self):
         html = format_content_to_html("```\nx ` y `` z\n```")
-        assert "<pre class=\"code-block\"><code class=\"\">x ` y `` z</code></pre>" == html
+        assert '<pre class="code-block"><code' in html
+        assert "x ` y `` z" in html
 
     def test_a_fence_inside_a_longer_fence(self):
         html = format_content_to_html("````\n```\ncode\n```\n````")
-        assert html == (
-            '<pre class="code-block"><code class="">```\ncode\n```</code></pre>'
-        )
+        assert html.startswith('<pre class="code-block"><code')
+        assert "```\ncode\n```" in html
 
-
-class TestSplitOutCodeFences:
-    def test_no_fences(self):
-        assert _split_out_code_fences("hello") == [(None, "hello")]
-
-    def test_single_fence(self):
-        parts = _split_out_code_fences("before\n```\ncode\n```\nafter")
-        assert parts == [(None, "before\n"), ("", "code\n"), (None, "after")]
-
-    def test_adjacent_fences(self):
-        parts = _split_out_code_fences("```\na\n```\n```\nb\n```")
-        assert parts == [("", "a\n"), ("", "b\n")]
-
-    def test_the_language_is_carried(self):
-        assert _split_out_code_fences("```python\nx = 1\n```") == [("python", "x = 1\n")]
-
-    def test_a_longer_fence_holds_shorter_runs(self):
-        """Four backticks around a line of three: the three are content."""
-        text = "````\n```\ncode\n```\n````" + "\n"
-        assert _split_out_code_fences(text) == [("", "```\ncode\n```\n")]
-
-    def test_tilde_fences_are_fences(self):
-        assert _split_out_code_fences("~~~\nx\n~~~") == [("", "x\n")]
-
-    def test_an_unclosed_fence_is_prose(self):
-        assert _split_out_code_fences("```\nstill going") == [(None, "```\nstill going")]
+    @pytest.mark.parametrize("text", [
+        "```\nx\n```",                 # three backticks
+        "~~~\nx\n~~~",                 # tildes
+        "```\nstill going",             # unclosed: markdown-it decides
+        "1. step\n\n    ```python\n    x = 1\n    ```\n",   # inside a list
+        "> ```python\n> x = 1\n> ```\n",                      # inside a quote
+    ])
+    def test_every_fence_gets_the_code_block_class(self, text):
+        """The class carries the styling and the Copy button, so a fence inside
+        a list or a quote needs it as much as one at the top level."""
+        assert '<pre class="code-block">' in format_content_to_html(text)
+        assert "<pre><code" not in format_content_to_html(text)
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -1021,6 +1011,15 @@ class TestWhereAReplyCanBeSplit:
         text = "one\n\ntwo\n\nthree"
         first = _safe_paragraph_boundary(text)
         assert _safe_paragraph_boundary(text, first) == first
+
+    @pytest.mark.parametrize("text", [
+        "- item\n\n  continuation",      # a list continues at two spaces
+        "text\n\n    indented code",     # indented code may hold blank lines
+        "1. step\n\n    more of it",     # a numbered list continues at four
+    ])
+    def test_an_indented_next_line_holds_the_cut(self, text):
+        """The paragraph after the blank may belong to what came before."""
+        assert _safe_paragraph_boundary(text) == 0
 
     def test_a_streaming_block_is_formatted_up_to_the_last_paragraph(self):
         html = _streaming_block_html(' id="blk-1-0"', "a *b*\n\nc")
